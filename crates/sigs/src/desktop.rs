@@ -3090,6 +3090,60 @@ pub fn stream_quality_check(image: &Image<'_>) -> Found<usize> {
    one("stream quality entitlement check", &shared_leaves)
 }
 
+/// Finds the `test reg, reg; je <cleanup>` guard in `probe_hardware_ladder`.
+///
+/// Turns `test` (`0x85`) into `xor` (`0x31`) so the probe jumps to its
+/// original candidate-drop and `None` return path.
+pub fn hardware_ladder_probe(image: &Image<'_>) -> Found<crate::locate::CodePatch> {
+   if Abi::of(image) != Abi::SysV {
+      return Err("hardware ladder probe is decoded on Linux builds only".to_owned());
+   }
+   let addr = one(
+      "hardware ladder probe: open failed",
+      &image.find_bytes(b"hardware ladder probe: open failed"),
+   )?;
+   let mut fns = lea_refs(image, addr)
+      .into_iter()
+      .filter_map(|lea| image.function_bounds(lea))
+      .collect::<Vec<_>>();
+   fns.sort_unstable();
+   fns.dedup();
+   let (start, end) = one("hardware ladder probe", &fns)?;
+   let code = image
+      .read(start, (end - start).min(512))
+      .ok_or_else(|| format!("unreadable hardware ladder probe @ {start:#x}"))?;
+   let lines = phoenix_hook::x86::disasm(code, start, 80);
+   let midpoint = start + (end - start) / 2;
+   let mut sites = Vec::new();
+   for pair in lines.windows(2) {
+      let [test_line, je_line] = pair else {
+         continue;
+      };
+      if !test_line.text.starts_with("test ") || !je_line.text.starts_with("je ") {
+         continue;
+      }
+      let Some(target) = je_line.target else {
+         continue;
+      };
+      if !(midpoint..end).contains(&target) {
+         continue;
+      }
+      let Some(bytes) = image.read(test_line.addr, 3) else {
+         continue;
+      };
+      if matches!(bytes[0], 0x48 | 0x49 | 0x4C | 0x4D) && bytes[1] == 0x85 {
+         sites.push(test_line.addr + 1);
+      }
+   }
+   let site = one("hardware ladder probe guard", &sites)?;
+   Ok(crate::locate::CodePatch {
+      site,
+      len: 1,
+      shipped: [0x85, 0, 0, 0],
+      patched: [0x31, 0, 0, 0],
+   })
+}
+
 /// GPUI's `LinuxPlatform::primary_display` and `displays`, the slot before
 /// it in the `Platform` vtable.
 #[derive(Debug, Clone, Copy)]

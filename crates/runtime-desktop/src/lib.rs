@@ -46,6 +46,8 @@ mod shortcuts;
 mod sidebar;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod soundshare_fix;
+#[cfg(target_os = "linux")]
+mod vaapi_fix;
 mod spotify;
 mod staff;
 mod sticker;
@@ -288,6 +290,8 @@ pub fn prepare() -> Result<(), Error> {
    feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
    #[cfg(target_os = "linux")]
    feature("soundshare_fix", || soundshare_fix::install(&image));
+   #[cfg(target_os = "linux")]
+   feature("vaapi_fix", || vaapi_fix::install(&image));
    #[cfg(target_os = "linux")]
    feature("stream_override", || stream_override::install(&image));
    #[cfg(target_os = "linux")]

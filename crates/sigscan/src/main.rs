@@ -378,6 +378,10 @@ fn check(
                desktop::stream_quality_check(image).map(at),
             );
             report(
+               "hardware ladder probe",
+               desktop::hardware_ladder_probe(image).map(|found| format!("{found:?}")),
+            );
+            report(
                "linux primary display",
                desktop::linux_primary_display(image).map(|found| {
                   format!(
