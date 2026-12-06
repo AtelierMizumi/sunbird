@@ -32,7 +32,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
   ```
 
-- **Linux / CachyOS / Arch-based x86-64 (Recommended — Build latest `linux-patches` from source: integrated with upstream 0.6.7, Unauthorized Access-Gate Bypass, Go Live 1080p/1440p/Source 60FPS unlock, PipeWire Soundshare Error 1001 fix & Fast Boot):**
+- **Linux / CachyOS / Arch-based x86-64 (Recommended — Build latest `linux-patches` from source: integrated with upstream 0.7.0, Unauthorized Access-Gate Bypass, Go Live 1080p/1440p/Source 60FPS unlock, PipeWire Soundshare Error 1001 fix & Fast Boot):**
 
   > **Prerequisite:** You must provide your own Discord Phoenix Linux x64 AppImage (`discord-desktop-linux-x64.AppImage`) placed at `~/Applications/discord-desktop-linux-x64.AppImage`.
 
@@ -209,6 +209,7 @@ This fork adds Linux Desktop patches controllable from the bundled [`plugins/str
 
 - **Go Live Preset Unlock (`stream-unlock`, using the upstream stream hooks)**: Unlocks `1080p`, `1440p`, `Source`, and `60 FPS` presets directly in Discord Phoenix's Go Live UI and `StreamDescriptor` metadata without spoofing global `premium_type`. Disable via `SUNBIRD_UNLOCK_STREAM=0` or the plugin toggle.
 - **Linux PipeWire Soundshare Fix (`Error: 1001`)**: Hooks `libpulse`'s `pa_context_get_sink_input_info{,_list}` via GOT to skip paused (`Corked: yes`) browser tabs and idle/dummy TTS sinks (`speech-dispatcher-dummy` / `pulse.idle.timeout`), eliminating the 30-second `pipewire-pulse` timeout loop.
+- **i965 hardware ladder workaround**: When `LIBVA_DRIVER_NAME=i965`, skip repeated hardware encoder probes through their original cleanup path. Set `SUNBIRD_DISABLE_HW_LADDER=0` to disable the workaround or `SUNBIRD_DISABLE_HW_LADDER=1` to enable it explicitly.
 - **Custom MediaEngine Override (advanced)**: Optional vtable hook on `RustEngineConnection` (`SUNBIRD_STREAM_OVERRIDE=1920x1080@60:8000` or via plugin settings) to override resolution, FPS, and bitrate directly inside `PhoenixMediaEngine`.
 
 - **macOS:** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once. If banners or Dock badges are missing, open **System Settings → Notifications**, select **Discord Phoenix** (or **Sunbird** if listed), and turn on **Allow Notifications** and **Badge application icon**.

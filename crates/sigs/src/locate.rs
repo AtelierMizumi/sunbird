@@ -91,6 +91,8 @@ pub mod user_panel;
 #[cfg(desktop_locators)]
 pub mod video;
 #[cfg(desktop_locators)]
+pub mod vaapi;
+#[cfg(desktop_locators)]
 pub mod views;
 #[cfg(desktop_locators)]
 pub mod wheel;

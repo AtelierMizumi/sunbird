@@ -349,6 +349,10 @@ fn check(
          report("access enforced", locate::access_enforced(ix).map(|func| at(func.start)));
          if abi == x86::Abi::SysV && !macho {
             report(
+               "hardware ladder probe",
+               locate::vaapi::hardware_ladder_probe(ix).map(|patch| format!("{patch:?}")),
+            );
+            report(
                "stream engine",
                locate::stream_engine::stream_quality_vtable(ix).map(|found| format!("{found:?}")),
             );
