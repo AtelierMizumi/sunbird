@@ -1,7 +1,9 @@
 //! Installs the Discord build that Sunbird's Updater tab downloaded and
-//! unpacked into `%LOCALAPPDATA%\Sunbird\discord\<version>`
+//! unpacked into `%LOCALAPPDATA%\Sunbird\discord\<version>` (or `manual` for
+//! an explicit developer manifest install)
 //! (`crates/runtime-desktop/src/discord_update.rs`), while Discord is closed.
-//! A newer Discord is never downgraded.
+//! Normal pinned updates never downgrade a newer Discord; an explicit `manual`
+//! install swaps in regardless of version or channel.
 
 use std::{
    ffi::c_void,
@@ -18,7 +20,17 @@ use std::{
 /// Phoenix's executable names before `discord-packaging.json` named it.
 /// Package 2.0.2 renamed build 2498's `Discord.exe` to
 /// `DiscordDevelopment.exe`.
-const CLIENTS: [&str; 2] = ["Discord.exe", "DiscordDevelopment.exe"];
+const CLIENTS: [&str; 4] = [
+   "Discord.exe",
+   "DiscordDevelopment.exe",
+   "DiscordCanary.exe",
+   "DiscordPTB.exe",
+];
+
+/// Directory name for a developer-picked manifest build that bypasses the
+/// downgrade guard.
+const MANUAL: &str = "manual";
+const MANUAL_LABEL: &str = "manual.label";
 
 /// Phoenix's executable in `app`: the one its packaging file names, else the
 /// higher version of the known names, and the later name on a tie.
@@ -48,10 +60,25 @@ fn packaged(app: &Path) -> Option<PathBuf> {
 }
 
 /// Moves the newest staged build into `app` when it is newer than the
-/// installed Discord, which must be closed. A failed move puts every file
-/// back.
+/// installed Discord, which must be closed. An explicit developer-staged
+/// `manual` directory swaps in regardless of version or channel. A failed move
+/// puts every file back.
 pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
-   let Ok(entries) = fs::read_dir(home.join("discord")) else {
+   let dir = home.join("discord");
+   let manual = dir.join(MANUAL);
+   if manual.is_dir() {
+      let old = client(app);
+      swap(&manual, app)?;
+      if let Some(old) = old
+         && client(app).is_some_and(|new| new != old)
+      {
+         let _ = fs::remove_file(old);
+      }
+      let _ = fs::remove_dir_all(&manual);
+      let _ = fs::remove_file(dir.join(MANUAL_LABEL));
+      return Ok(());
+   }
+   let Ok(entries) = fs::read_dir(&dir) else {
       return Ok(());
    };
    // Unpacking writes `<version>.partial`, which doesn't parse.
@@ -64,10 +91,10 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
       return Ok(());
    };
    let old = client(app);
+   // An unreadable version could be a newer Discord, so it is never replaced.
    if old
       .as_ref()
-      .and_then(|exe| installed(exe))
-      .is_none_or(|installed| installed < version)
+      .is_none_or(|exe| installed(exe).is_some_and(|installed| installed < version))
    {
       swap(&staged, app)?;
       // A renamed executable leaves the old one, which nothing updates.
@@ -112,11 +139,20 @@ fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
       Ok(())
    });
    if let Err(err) = result {
+      let mut stuck = Vec::new();
       for (from, dest, old) in moved.into_iter().rev() {
-         let _ = fs::rename(&dest, &from);
-         if let Some(old) = old {
-            let _ = fs::rename(old, &dest);
+         let restored = fs::rename(&dest, &from)
+            .and_then(|()| old.map_or(Ok(()), |old| fs::rename(old, &dest)));
+         if restored.is_err() {
+            stuck.push(dest.display().to_string());
          }
+      }
+      if !stuck.is_empty() {
+         misstep::bail!(
+            "Sunbird couldn't install the Discord update ({err}) or put these files back, so \
+             reinstall Discord: {}",
+            stuck.join(", ")
+         );
       }
       misstep::bail!("Sunbird couldn't install the Discord update: {err}");
    }
@@ -238,11 +274,15 @@ mod tests {
    fn replaces_a_renamed_client() {
       let root = std::env::temp_dir().join(format!("sunbird-rename-{}", std::process::id()));
       let (home, app) = (root.join("home"), root.join("app"));
-      let staged = home.join("discord").join("0.1.0.2498");
+      let staged = home.join("discord").join("99.0.0.0");
       fs::create_dir_all(&staged).unwrap();
       fs::create_dir_all(&app).unwrap();
-      fs::write(staged.join("DiscordDevelopment.exe"), "new").unwrap();
-      fs::write(app.join("Discord.exe"), "old").unwrap();
+      // kernel32.dll's version resource sits below the staged build's.
+      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+         .join("System32")
+         .join("kernel32.dll");
+      fs::copy(&stand_in, staged.join("DiscordDevelopment.exe")).unwrap();
+      fs::copy(&stand_in, app.join("Discord.exe")).unwrap();
       apply(&home, &app).unwrap();
       assert!(!app.join("Discord.exe").exists());
       assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
@@ -260,6 +300,41 @@ mod tests {
       )
       .unwrap();
       assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn manual_build_bypasses_downgrade_guard() {
+      let root = std::env::temp_dir().join(format!("sunbird-manual-{}", std::process::id()));
+      let (home, app) = (root.join("home"), root.join("app"));
+      let staged = home.join("discord").join(MANUAL);
+      fs::create_dir_all(&staged).unwrap();
+      fs::create_dir_all(&app).unwrap();
+      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+         .join("System32")
+         .join("kernel32.dll");
+      // Existing exe has a real version resource; staged exe is an empty stub
+      // (lower/unreadable version) on another channel, which normal `apply`
+      // would refuse.
+      fs::copy(&stand_in, app.join("DiscordDevelopment.exe")).unwrap();
+      fs::write(staged.join("DiscordCanary.exe"), "canary-build").unwrap();
+      fs::write(
+         staged.join("discord-packaging.json"),
+         r#"{"channel": "canary", "runtime_executable": "DiscordCanary.exe"}"#,
+      )
+      .unwrap();
+      fs::write(home.join("discord").join(MANUAL_LABEL), "canary 2.0.100809").unwrap();
+
+      apply(&home, &app).unwrap();
+
+      assert!(!app.join("DiscordDevelopment.exe").exists());
+      assert_eq!(client(&app), Some(app.join("DiscordCanary.exe")));
+      assert_eq!(
+         fs::read_to_string(app.join("DiscordCanary.exe")).unwrap(),
+         "canary-build"
+      );
+      assert!(!staged.exists());
+      assert!(!home.join("discord").join(MANUAL_LABEL).exists());
       fs::remove_dir_all(root).unwrap();
    }
 }

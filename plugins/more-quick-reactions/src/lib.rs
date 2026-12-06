@@ -42,6 +42,7 @@ fn apply(count: f64) {
 struct MoreQuickReactions;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    settings: Options,
    grants: [],
    description: "Shows more quick reactions in the message hover bar",

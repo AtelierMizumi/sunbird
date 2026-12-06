@@ -86,14 +86,38 @@ pub struct ManaTheme {
 /// Locates `ManaTheme` global hooks, `SemanticColors::get_mut`, and the
 /// `ManaTheme` / `SemanticColors` layout.
 pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
-   let global = locate_global(ix)?;
+   let globals = locate_global(ix);
+   let starts = globals.iter().map(|func| func.start).collect::<Vec<_>>();
+   if let [global] = globals[..] {
+      return from_global(ix, global, &starts);
+   }
+   // Some builds also inline the panic into functions that read the global
+   // without going through `App::global`.
+   let found = globals
+      .iter()
+      .filter_map(|&global| from_global(ix, global, &starts).ok())
+      .collect::<Vec<_>>();
+   match <[ManaTheme; 1]>::try_from(found) {
+      Ok([theme]) => Ok(theme),
+      Err(found) => {
+         Err(format!(
+            "App::global::<ManaTheme> matched {} times, {} decode",
+            globals.len(),
+            found.len()
+         ))
+      },
+   }
+}
+
+/// `readers` are every function loading the type name, `global` among them.
+fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
    let type_ids = candidate_type_ids(ix, global);
    if type_ids.is_empty() {
       return Err(format!("ManaTheme TypeId not found in {global:?}"));
    }
    let (set_global, drop_in_place, size) = locate_set_global(ix, &type_ids)?;
    let sync_theme = locate_sync_theme(ix, set_global)?;
-   let sync_pool = locate_sync_pool(ix, set_global, sync_theme, global.start)?;
+   let sync_pool = locate_sync_pool(ix, set_global, sync_theme, readers)?;
    let get_mut = locate_get_mut(ix)?;
    let colors_size = decode_colors_size(ix, get_mut)?;
    let (theme_ref, colors_ref, pre_filter) = decode_drop_layout(ix, drop_in_place, size)?;
@@ -120,9 +144,9 @@ pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
    })
 }
 
-/// The unique function that loads the exact `"mana_gpui::theme::ManaTheme"`
-/// string address (used in `App::global`'s missing-global panic message).
-fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+/// The functions that load the exact `"mana_gpui::theme::ManaTheme"` string
+/// address (used in `App::global`'s missing-global panic message).
+fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Vec<Func<'ix>> {
    const TYPE_NAME: &[u8] = b"mana_gpui::theme::ManaTheme";
 
    let mut candidates = Vec::new();
@@ -131,7 +155,7 @@ fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    }
    candidates.sort_unstable_by_key(|func| func.start);
    candidates.dedup_by_key(|func| func.start);
-   one("App::global::<ManaTheme>", &candidates)
+   candidates
 }
 
 /// Where `App::global::<ManaTheme>` reads `TypeId::of::<ManaTheme>()` from.
@@ -598,7 +622,7 @@ fn locate_sync_pool(
    ix: &Index<'_>,
    set_global: usize,
    sync_theme: usize,
-   global: usize,
+   readers: &[usize],
 ) -> Found<usize> {
    let func = ix.func(set_global)?;
    let mut candidates = Vec::new();
@@ -607,8 +631,11 @@ fn locate_sync_pool(
       for (idx, pair) in calls.windows(2).enumerate() {
          if pair[0] == set_global && pair[1] == sync_theme {
             for &callee in calls[idx + 2..].iter().take(3) {
-               if let Ok(cf) = ix.func(callee)
-                  && cf.calls().contains(&global)
+               // Later builds inline `App::global` into the pool sync.
+               if readers.contains(&callee)
+                  || ix
+                     .func(callee)
+                     .is_ok_and(|cf| cf.calls().iter().any(|call| readers.contains(call)))
                {
                   candidates.push(callee);
                }
@@ -852,7 +879,7 @@ pub struct SceneDraw {
 /// `Scene::quads` across Windows, Linux, and macOS.
 pub fn scene_draw(ix: &Index<'_>) -> Found<SceneDraw> {
    match ix.isa {
-      Isa::Aarch64 if ix.image.format == Format::MachO => scene_draw_metal(ix),
+      Isa::Aarch64 | Isa::X86_64 { .. } if ix.image.format == Format::MachO => scene_draw_metal(ix),
       Isa::X86_64 { .. } | Isa::Aarch64 => scene_draw_formatted(ix),
       Isa::Thumb2 => Err("scene draw locator requires x86-64 or arm64".to_owned()),
    }
@@ -1135,8 +1162,8 @@ fn shadow_layout_confirmed(ix: &Index<'_>) -> bool {
 }
 
 /// Whether some copy of a shader struct the binary carries lists `wgsl`
-/// (Linux source), `metal` (macOS source) or `reflected` (Windows DXBC
-/// `(name, offset)` members) field for field.
+/// (Linux source), `metal` (macOS source before 2498) or `reflected` (Windows
+/// DXBC or macOS AIR `(name, offset)` members) field for field.
 fn layout_confirmed(
    ix: &Index<'_>,
    header: &[u8],
@@ -1167,7 +1194,7 @@ fn layout_confirmed(
          .collect::<Vec<_>>();
       fields == wgsl || fields == metal
    });
-   source || reflects_layout(ix, reflected)
+   source || reflects_layout(ix, reflected) || super::metallib::reflects(ix.image, reflected)
 }
 
 /// Finds a struct's `$Element` member list in a DXBC `RDEF` chunk, whose
@@ -1287,8 +1314,12 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
       let Ok(func) = ix.func(addr) else {
          continue;
       };
-      quad_offsets.extend(find_arm64_quads_offset(ix, func));
-      quad_offsets.extend(quads_end_offset(func));
+      if ix.isa == Isa::Aarch64 {
+         quad_offsets.extend(find_arm64_quads_offset(ix, func));
+         quad_offsets.extend(quads_end_offset(func));
+      } else {
+         quad_offsets.extend(find_x64_quads_offset(ix, &func));
+      }
    }
    quad_offsets.sort_unstable();
    quad_offsets.dedup();
@@ -1342,6 +1373,112 @@ fn quads_end_offset(func: Func<'_>) -> Option<usize> {
          .then(|| usize::try_from(offset).ok()?.checked_sub(8))
          .flatten()
    })
+}
+
+/// `Scene::quads` from x86-64 code slicing the quads, `&quads[start..]`: it
+/// reads the `Vec`'s `len` (`[scene + quads + 0x10]`) nearby for the bounds
+/// check, loads its `ptr` (`[scene + quads + 8]`) and adds an index scaled by
+/// `size_of::<Quad>()`, 160, as `lea s, [i + i * 4]` and `shl s, 5` in either
+/// order or one `imul`.
+fn find_x64_quads_offset(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Instruction,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   const NEAR: usize = 24;
+   const AFTER: usize = 8;
+   let code = ix.image.read(func.start, func.end - func.start)?;
+   let insns = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE)
+      .into_iter()
+      .collect::<Vec<Instruction>>();
+   // `[base + disp]` with no index, as `(base, disp)`.
+   let field = |insn: &Instruction| {
+      (insn.op_count() == 2
+         && insn.op1_kind() == OpKind::Memory
+         && insn.memory_index() == Register::None
+         && insn.memory_base().is_gpr64()
+         && insn.memory_base() != Register::RSP
+         && insn.memory_base() != Register::RBP)
+         .then(|| (insn.memory_base(), insn.memory_displacement64()))
+   };
+   let full = |reg: Register| reg.full_register();
+   // The register holding `x * 160` after `insn`, given the register a
+   // previous step left holding `x * 5` or `x * 32`.
+   let scaled = |insn: &Instruction, partial: Option<Register>| -> (Option<Register>, bool) {
+      match insn.mnemonic() {
+         Mnemonic::Imul if insn.op_count() == 3 && insn.immediate(2) == 160 => {
+            (Some(full(insn.op0_register())), true)
+         },
+         Mnemonic::Lea
+            if insn.memory_index_scale() == 4
+               && insn.memory_base() == insn.memory_index()
+               && insn.memory_displacement64() == 0 =>
+         {
+            let done = partial == Some(full(insn.memory_base()));
+            (Some(full(insn.op0_register())), done)
+         },
+         Mnemonic::Shl if insn.op1_kind() == OpKind::Immediate8 && insn.immediate8() == 5 => {
+            let reg = full(insn.op0_register());
+            (Some(reg), partial == Some(reg))
+         },
+         _ => (partial, false),
+      }
+   };
+   let mut found = Vec::new();
+   for (at, load) in insns.iter().enumerate() {
+      if load.mnemonic() != Mnemonic::Mov || load.op0_kind() != OpKind::Register {
+         continue;
+      }
+      let Some((base, disp)) = field(load) else {
+         continue;
+      };
+      let ptr = full(load.op0_register());
+      let Some(quads) = disp.checked_sub(8).and_then(|at| usize::try_from(at).ok()) else {
+         continue;
+      };
+      let len = disp + 8;
+      let near = &insns[at.saturating_sub(NEAR)..(at + NEAR).min(insns.len())];
+      if !near.iter().any(|insn| field(insn) == Some((base, len))) {
+         continue;
+      }
+      let mut partial = None;
+      let mut stride = None;
+      for insn in insns.iter().skip(at + 1).take(AFTER) {
+         let adds = |reg: Register| {
+            let pair = match insn.mnemonic() {
+               Mnemonic::Lea
+                  if insn.memory_index_scale() == 1 && insn.memory_displacement64() == 0 =>
+               {
+                  [insn.memory_base(), insn.memory_index()]
+               },
+               Mnemonic::Add if insn.op1_kind() == OpKind::Register => {
+                  [full(insn.op0_register()), full(insn.op1_register())]
+               },
+               _ => return false,
+            };
+            pair == [ptr, reg] || pair == [reg, ptr]
+         };
+         if stride.is_some_and(adds) {
+            found.push(quads);
+            break;
+         }
+         let (next, done) = scaled(insn, partial);
+         partial = next;
+         if done {
+            stride = next;
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   let [quads] = found[..] else {
+      return None;
+   };
+   Some(quads)
 }
 
 /// Whether `func` is the DirectX renderer's quad upload on Windows arm64: it

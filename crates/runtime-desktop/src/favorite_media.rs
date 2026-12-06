@@ -186,8 +186,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = ORIGINAL.set(orig);
    }
-   // The builder's one attachment call to its gif/webp/avif test, and the
-   // embed helper's call to the same test, which decides for linked images.
+   // The builder's one attachment call to its animated format test (`gif`,
+   // `webp` or `avif` up to build 2383, `gif` or the animated flag on 2498),
+   // and the embed helper's call to the same test, which decides for linked
+   // images.
    for site in [found.animated_call, found.embed_animated_call] {
       // SAFETY: the test takes two borrowed strs and a flag.
       if let Some(orig) = unsafe {

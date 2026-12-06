@@ -24,12 +24,13 @@ interface Listed {
   name: string;
   description: string;
   warning?: string;
+  platform?: Phoenix.Manifest['platform'];
   format?: 'wasm';
 }
 // One line per plugin from crates/plugin-pack.
 interface Packed {
   name: string;
-  manifest: { description: string; warning?: string; unlisted?: boolean };
+  manifest: { description: string; warning?: string; unlisted?: boolean; platform?: Phoenix.Manifest['platform'] };
 }
 
 // The `// @` lines crates/runtime reads in Header and permissions.rs.
@@ -39,6 +40,7 @@ const banner = (manifest: Phoenix.Manifest): string => {
     `// @description ${manifest.description}`,
     `// @version ${manifest.version}`,
     `// @author ${manifest.author}`,
+    manifest.platform !== undefined && `// @platform ${[manifest.platform].flat().join(',')}`,
     manifest.enabled === false && '// @enabled false',
     manifest.warning && `// @warning ${manifest.warning}`,
     manifest.unlisted && '// @unlisted',
@@ -60,6 +62,7 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
   index.push({
     name,
     description: manifest.description,
+    platform: manifest.platform,
     ...(manifest.warning ? { warning: manifest.warning } : {}),
   });
 }
@@ -83,6 +86,7 @@ if (crates.length > 0) {
     index.push({
       name,
       description: manifest.description,
+      platform: manifest.platform,
       ...(manifest.warning ? { warning: manifest.warning } : {}),
       format: 'wasm',
     });

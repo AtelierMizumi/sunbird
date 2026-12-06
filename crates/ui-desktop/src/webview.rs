@@ -1,6 +1,6 @@
 //! Keyboard shortcuts in Discord's main window for Desktop Phoenix.
 //!
-//! Pressing `Ctrl+Shift+C` while Discord Phoenix is focused opens the Sunbird
+//! Pressing `Ctrl+Shift+X` while Discord Phoenix is focused opens the Sunbird
 //! `DevTools` / Runtime Console without a global hotkey that would steal it
 //! from browsers or editors, and plugin shortcuts (`phoenix.ui.addShortcut`)
 //! come the same way.
@@ -35,6 +35,7 @@ const VK_LCONTROL: i32 = 0xA2;
 const VK_RCONTROL: i32 = 0xA3;
 const VK_LMENU: i32 = 0xA4;
 const VK_RMENU: i32 = 0xA5;
+const VK_F1: usize = 0x70;
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -90,8 +91,13 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Whether a key press is Sunbird's: `Ctrl+Shift+C`, or a plugin's shortcut.
+/// Whether a key press is Sunbird's: `Ctrl+Shift+X`, a plugin's shortcut, or F1
+/// while the `no-f1` tweak holds it.
 fn take_key(wparam: usize, lparam: isize) -> bool {
+   // Repeats too, or holding F1 reaches Discord after the first press.
+   if wparam == VK_F1 && crate::f1_taken() {
+      return true;
+   }
    let repeat = (lparam & 0x4000_0000) != 0;
    // Virtual key codes for letters and digits are their ASCII.
    let Ok(key) = u8::try_from(wparam) else {
@@ -104,7 +110,7 @@ fn take_key(wparam: usize, lparam: isize) -> bool {
    let down = |vk| unsafe { GetKeyState(vk) } < 0;
    // AltGr arrives as a synthetic left Ctrl plus right Alt, so on layouts with
    // AltGr characters it would otherwise read as a Ctrl+Alt shortcut.
-   if down(VK_LCONTROL) && down(VK_RMENU) && !down(VK_RCONTROL) && !down(VK_LMENU) {
+   if alt_gr_down() {
       return false;
    }
    let shortcut = crate::Shortcut {
@@ -113,11 +119,18 @@ fn take_key(wparam: usize, lparam: isize) -> bool {
       shift: down(VK_SHIFT),
       alt: down(VK_MENU),
    };
-   if key == b'C' && shortcut.ctrl && shortcut.shift && !shortcut.alt {
+   if key == b'X' && shortcut.ctrl && shortcut.shift && !shortcut.alt {
       crate::open_devtools();
       return true;
    }
    (shortcut.ctrl || shortcut.alt) && crate::take_shortcut(shortcut)
+}
+
+#[must_use]
+pub fn alt_gr_down() -> bool {
+   // SAFETY: reads the calling window thread's keyboard state.
+   let down = |vk| unsafe { GetKeyState(vk) } < 0;
+   down(VK_LCONTROL) && down(VK_RMENU) && !down(VK_RCONTROL) && !down(VK_LMENU)
 }
 
 struct FindCtx {
@@ -183,13 +196,13 @@ fn hook_window_thread() -> bool {
       thread != 0 && !SetWindowsHookExW(WH_GETMESSAGE, key_hook, ptr::null_mut(), thread).is_null()
    };
    if hooked {
-      log::info!("devtools: Ctrl+Shift+C and plugin shortcuts hooked on Discord's window thread");
+      log::info!("devtools: Ctrl+Shift+X and plugin shortcuts hooked on Discord's window thread");
    }
    hooked
 }
 
 /// Starts a background watcher that hooks Discord's main window thread as
-/// soon as GPUI opens the window, so `Ctrl+Shift+C` works right away.
+/// soon as GPUI opens the window, so `Ctrl+Shift+X` works right away.
 pub fn start_window_hook() {
    if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
       return;
@@ -207,6 +220,6 @@ pub fn start_window_hook() {
             }
             thread::sleep(Duration::from_millis(250));
          }
-         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+C stays off");
+         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+X stays off");
       });
 }

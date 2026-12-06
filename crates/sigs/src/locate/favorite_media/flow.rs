@@ -450,6 +450,14 @@ impl Body {
             {
                Some(Val::Imm(0))
             },
+            // Moving a value into a zeroed register under a condition makes
+            // the `Option` of it a getter would return (build 2498 inlines
+            // the accessory context's).
+            Mnemonic::Cmove | Mnemonic::Cmovne
+               if state.regs.get(&insn.op0_register().full_register()) == Some(&Val::Imm(0)) =>
+            {
+               read(&state, 1)
+            },
             Mnemonic::Push => read(&state, 0),
             Mnemonic::Pop => depth.and_then(|d| state.slots.get(&-d).copied()),
             _ => None,

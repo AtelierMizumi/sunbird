@@ -23,6 +23,7 @@ struct Options {
 struct NoPendingCount;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    settings: Options,
    grants: [],
    description: "Hides the badge counts of incoming friend requests and message requests (Desktop)",

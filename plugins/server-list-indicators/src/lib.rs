@@ -92,6 +92,7 @@ async fn refresh() {
 struct ServerListIndicators;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [discord_write],
    settings: Options,
    description: "Shows online friend and server counts under Home in the desktop server list",

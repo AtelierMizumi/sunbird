@@ -42,7 +42,7 @@ use crate::{
 
 /// How far before a match a string literal can start. Rust merges literals
 /// into one blob, so code loads the start of the literal, not the match.
-const LITERAL_REACH: usize = 512;
+pub(crate) const LITERAL_REACH: usize = 512;
 
 /// The longest `&str` the string table records.
 const MAX_STR: usize = 4096;
@@ -237,11 +237,6 @@ impl<'img> Index<'img> {
       drop(self.tables.set(tables));
    }
 
-   #[must_use]
-   pub const fn function_count(&self) -> usize {
-      self.functions.len()
-   }
-
    /// The function holding `addr`.
    #[must_use]
    pub fn function(&self, addr: usize) -> Option<Func<'_>> {
@@ -339,12 +334,6 @@ impl<'img> Index<'img> {
          calls: Refs(sorted::join(calls)),
          addrs: Refs(sorted::join(addrs)),
       }
-   }
-
-   /// How many calls and address loads the tables hold.
-   pub fn ref_counts(&self) -> (usize, usize) {
-      let tables = self.tables();
-      (tables.calls.0.len(), tables.addrs.0.len())
    }
 
    /// Builds the reference tables now, which every query below needs.

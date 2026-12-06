@@ -189,16 +189,16 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
    }
 
-   fn pick_js_path() -> Option<PathBuf> {
+   fn pick_plugin_path() -> Option<PathBuf> {
       // SAFETY: only reads the calling thread's identity.
       if unsafe { pthread_main_np() } != 0 {
          // SAFETY: on the main thread inside its run loop's autorelease pool.
-         return unsafe { pick_js_open_panel() };
+         return unsafe { pick_plugin_open_panel() };
       }
       let (tx, rx) = mpsc::channel();
       on_main(move || {
          // SAFETY: on the main thread inside its autorelease pool.
-         let picked = unsafe { pick_js_open_panel() };
+         let picked = unsafe { pick_plugin_open_panel() };
          let _ = tx.send(picked);
       });
       rx.recv().ok().flatten()
@@ -310,7 +310,7 @@ unsafe fn write_pasteboard(text: &str) -> bool {
 /// # Safety
 ///
 /// Must run on the main thread inside an autorelease pool.
-unsafe fn pick_js_open_panel() -> Option<PathBuf> {
+unsafe fn pick_plugin_open_panel() -> Option<PathBuf> {
    const MODAL_OK: isize = 1;
    // SAFETY: on the main thread; every AppKit object is checked for nil.
    unsafe {
@@ -325,13 +325,15 @@ unsafe fn pick_js_open_panel() -> Option<PathBuf> {
       send_id(
          panel,
          sel(c"setTitle:"),
-         ns_string("Install Sunbird Plugin (.js)"),
+         ns_string("Install Sunbird Plugin (.js, .wasm)"),
       );
       send_bool(panel, sel(c"setCanChooseFiles:"), true);
       send_bool(panel, sel(c"setCanChooseDirectories:"), false);
       send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
-      let types = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), ns_string("js"));
+      let types = send(class(c"NSMutableArray"), sel(c"array"));
       if !types.is_null() {
+         send_id(types, sel(c"addObject:"), ns_string("js"));
+         send_id(types, sel(c"addObject:"), ns_string("wasm"));
          send_id(panel, sel(c"setAllowedFileTypes:"), types);
       }
       let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
@@ -566,9 +568,9 @@ fn start_status_item() {
                   ns_string(action.label()),
                   sel(c"sunbirdTray:"),
                   // An uppercase key adds Shift to the default Command, so
-                  // the menu shows the monitor's Shift-Command-C.
+                  // the menu shows the monitor's Shift-Command-X.
                   ns_string(if matches!(action, TrayAction::OpenDevtools) {
-                     "C"
+                     "X"
                   } else {
                      ""
                   }),
@@ -591,14 +593,15 @@ struct Shortcut {
    run:       fn(),
 }
 
-/// Sunbird's shortcuts while Discord is focused: Command-Shift-C opens its
+/// Sunbird's shortcuts while Discord is focused: Command-Shift-X opens its
 /// `DevTools`, which Discord leaves free. Matched by physical key code so
 /// non-Latin layouts (Russian, Greek, etc.) trigger the same key.
-const KVK_ANSI_C: u16 = 0x08;
+const KVK_ANSI_X: u16 = 0x07;
+const KVK_F1: u16 = 0x7A;
 const SHORTCUTS: [Shortcut; 1] = [Shortcut {
    modifiers: COMMAND_SHIFT,
-   code:      KVK_ANSI_C,
-   label:     "c",
+   code:      KVK_ANSI_X,
+   label:     "x",
    run:       crate::open_devtools,
 }];
 
@@ -641,6 +644,9 @@ extern "C" fn key_down(_block: *const Block, event: Id) -> Id {
          send_usize(event, sel(c"modifierFlags")),
       )
    };
+   if code == KVK_F1 && crate::f1_taken() {
+      return ptr::null_mut();
+   }
    let pressed = flags & MODIFIERS;
    let Some(shortcut) = SHORTCUTS
       .iter()
@@ -725,6 +731,6 @@ fn start_shortcuts() {
    if monitor.is_null() {
       log::info!("shortcuts: AppKit refused the key monitor");
    } else {
-      log::info!("shortcuts: Command-Shift-C opens DevTools");
+      log::info!("shortcuts: Command-Shift-X opens DevTools");
    }
 }

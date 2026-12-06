@@ -67,11 +67,11 @@ pub(super) fn pick_sticker_press(id: &str, frame: &[u8]) -> Vec<Op> {
    Vec::new()
 }
 
-fn give_back(frame: &[u8]) {
+pub fn give_back(frame: &[u8]) {
    patches().resent.push(frame.to_owned());
    if !bridge::inject(frame) {
       patches().resent.retain(|sent| *sent != frame);
-      log::warn!("patches: the picker did not take the press back");
+      log::warn!("patches: Phoenix did not take a press back");
    }
 }
 
@@ -169,7 +169,7 @@ mod check {
 
    fn hook_check() -> Option<(Inline, usize)> {
       let image = &phoenix_runtime::state()?.image;
-      let found = crate::with_index(image, phoenix_sigs::locate::emoji_check)
+      let found = crate::located::get("emoji_check", image, true, phoenix_sigs::locate::emoji_check)
          .inspect_err(|err| log::warn!("emoji check: {err}, Nitro-locked emojis stay locked"))
          .ok()?;
       // ShadowHook picks ARM or Thumb by bit 0, and arm32 code is Thumb.

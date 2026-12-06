@@ -285,17 +285,20 @@ fn offset_in(
 /// A unit-variant serializer passes the type name as the key, the variant's
 /// index as the value argument and the variant's name after it, in the next
 /// two argument registers or on the stack. The named variant's index is the
-/// one passed with its exact name and length.
+/// one passed with its exact name and length. Arms that jump to one shared
+/// call (build 2498's `MediaKind`) each end at their jump, or every arm would
+/// share the last arm's index.
 fn variant_in(steps: &[Step], abi: Abi, is_name: impl Fn(usize, usize) -> bool) -> Option<u64> {
    let (ptr, len) = (abi.isa.arg(4), abi.isa.arg(5));
    let sp = abi.isa.sp();
-   let mut from = 0;
+   // Where the current arm and the current call's span start.
+   let (mut from, mut call_from) = (0, 0);
    for (at, step) in steps.iter().enumerate() {
-      if !matches!(step.op, Op::Call(_)) {
+      let jump = matches!(step.op, Op::Jump(_));
+      if !jump && !matches!(step.op, Op::Call(_)) {
          continue;
       }
       let window = &steps[from..at];
-      from = at + 1;
       let targets = window.iter().filter_map(|s| {
          match s.op {
             Op::Addr { reg, target } if Some(reg) == ptr || ptr.is_none() => Some(target),
@@ -321,13 +324,20 @@ fn variant_in(steps: &[Step], abi: Abi, is_name: impl Fn(usize, usize) -> bool) 
             .iter()
             .any(|&n| usize::try_from(n).is_ok_and(|n| is_name(target, n)))
       });
-      if exact {
-         return window.iter().rev().find_map(|s| {
+      let value = |window: &[Step]| {
+         window.iter().rev().find_map(|s| {
             match s.op {
                Op::Imm { reg, value } if reg == abi.value => Some(value),
                _ => None,
             }
-         });
+         })
+      };
+      match (exact, jump) {
+         // The arm sets its index after the jump, so the window runs on.
+         (true, true) if value(window).is_none() => {},
+         (true, _) => return value(window).or_else(|| value(&steps[call_from..at])),
+         (false, true) => from = at + 1,
+         (false, false) => (from, call_from) = (at + 1, at + 1),
       }
    }
    None

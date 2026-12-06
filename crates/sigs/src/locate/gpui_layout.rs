@@ -181,7 +181,7 @@ fn stored_result(
 ///
 /// It stores the boxed closure into its copy of `self` with the closure's
 /// vtable in the next word, and copies that copy out to its return slot.
-fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
+pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
    const VTABLE: usize = 6;
    const COPY: usize = 12;
    let steps = ix.func(setter).ok()?.flat_steps();

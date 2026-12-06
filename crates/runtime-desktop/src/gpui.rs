@@ -14,6 +14,8 @@ use std::{
    ffi::c_void,
    mem::MaybeUninit,
    ptr,
+   slice,
+   str,
    sync::{
       Arc,
       LazyLock,
@@ -23,14 +25,9 @@ use std::{
    },
 };
 
-use phoenix_runtime::{
-   Chosen,
-   Control,
-   update::{
-      self,
-      Catalog,
-      Listed,
-   },
+use phoenix_runtime::update::{
+   self,
+   Listed,
 };
 use phoenix_sigs::{
    layout,
@@ -41,6 +38,7 @@ use phoenix_sigs::{
          GpuiLayout,
          StyleOffsets,
       },
+      select,
       svg::{
          SvgBuilders,
          svg_builders,
@@ -48,15 +46,14 @@ use phoenix_sigs::{
    },
 };
 
-use crate::{
-   modal::{
-      ModalButton,
-      ModalSection,
-      PageModalSpec,
-      SettingField,
-   },
-   sret_wrap,
-};
+mod catalog;
+mod chrome;
+mod general;
+mod page;
+mod plugin_page;
+mod plugins;
+
+use crate::sret_wrap;
 
 /// `gpui::SharedString` (24 bytes): tag `0x18` is `Static(&'static str)` and
 /// `0x19` is `Arc<str>`, the `ArcInner` at `ptr` with the bytes at `+0x10`.
@@ -240,6 +237,7 @@ unsafe impl Send for RcFnVtbl {}
 
 static SWITCH_FN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(switch_callback as *const c_void);
 static BUTTON_FN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(button_callback as *const c_void);
+static SELECT_FN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(select_callback as *const c_void);
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -302,7 +300,7 @@ unsafe fn element_press(
          && let Some(action) = lookup_action((data as u64).wrapping_sub(1))
       {
          run(action, window.cast_mut().cast(), app.cast());
-         crate::modal::force_redraw();
+         crate::settings::refresh();
       }
    });
 }
@@ -422,7 +420,13 @@ struct UiState {
    filter_open:         bool,
    catalog_filter:      Option<CatalogGroup>,
    catalog_filter_open: bool,
+   #[cfg(windows)]
+   manifest_open:       bool,
 }
+
+/// The release this build belongs to. `update::VERSION` is the build stamp
+/// the site compares, which reads as noise in the header.
+const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 /// The catalog's plugins by desktop support.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -440,11 +444,23 @@ impl Default for UiState {
          filter_open:         false,
          catalog_filter:      None,
          catalog_filter_open: false,
+         #[cfg(windows)]
+         manifest_open:       false,
       }
    }
 }
 
 static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
+
+/// Turns every plugin this platform can run on or off.
+fn set_all_plugins(on: bool) {
+   for plugin in phoenix_runtime::plugins() {
+      if plugin.state.supported() && plugin.state.is_on() != on {
+         phoenix_runtime::set_enabled(&plugin.name, on);
+      }
+   }
+   crate::modal::force_redraw();
+}
 
 #[derive(Clone)]
 enum Action {
@@ -455,12 +471,16 @@ enum Action {
    ToggleCatalogFilterMenu,
    OpenPlugin(String),
    ToggleStaff,
+   ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
    ReloadAll,
+   SetAllPlugins(bool),
    OpenDevTools,
    JoinServer,
    CheckUpdates,
    ApplyUpdates,
+   RestartSunbird,
+   RestartWithoutPlugins,
    #[cfg(windows)]
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
@@ -470,6 +490,8 @@ enum Action {
    InstallFromFile,
    UninstallPlugin(String),
    InstallCatalog(String),
+   /// A native `Select`'s options, picked by index.
+   Choose(Vec<Self>),
 }
 
 /// What the Discord row's button does.
@@ -480,6 +502,11 @@ enum DiscordStep {
    Download,
    Cancel,
    Restart,
+   RefreshManifests,
+   SelectManifest(usize),
+   ToggleManifestMenu,
+   InstallSelected,
+   CustomManifest,
 }
 
 static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -519,6 +546,16 @@ unsafe fn switch_callback(
       };
       match action {
          Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
+         Action::ToggleDeveloperMode => {
+            if on {
+               general::confirm_developer_mode();
+            } else {
+               crate::config::update(|config| config.developer_mode = false);
+               std::thread::spawn(crate::config::save_or_report);
+               log::info!("sunbird developer mode disabled");
+            }
+            crate::settings::refresh();
+         },
          Action::SetStartupSetting(set) => {
             crate::config::update(|config| set(config, on));
             // The login entry is the registry or a file, so it is written off
@@ -527,6 +564,30 @@ unsafe fn switch_callback(
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
          _ => {},
+      }
+   });
+}
+
+/// A native `Select`'s `on_change(&self, &value, window, app)`, its value
+/// the picked option's index.
+unsafe fn select_callback(
+   self_ptr: *const u64,
+   value: *const SharedString,
+   window: *mut c_void,
+   app: *mut c_void,
+) {
+   if self_ptr.is_null() || value.is_null() {
+      return;
+   }
+   let _ = std::panic::catch_unwind(|| {
+      // SAFETY: `self_ptr` points to `RcInner.action_id`, and `value` is the
+      // `SharedString` Discord lends for this call.
+      let (id, value) = unsafe { (*self_ptr, shared_str(value)) };
+      let Some(Action::Choose(options)) = lookup_action(id) else {
+         return;
+      };
+      if let Some(pick) = value.and_then(|at| options.get(at.parse::<usize>().ok()?).cloned()) {
+         run(pick, window, app);
       }
    });
 }
@@ -577,26 +638,24 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter_open = !ui.catalog_filter_open;
          },
-         Action::OpenPlugin(name) => open_plugin_page(&name, window, app),
+         Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
+         Action::SetAllPlugins(on) => set_all_plugins(on),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::JoinServer => {
-            if let Err(err) = phoenix_ui_desktop::open_url(SERVER_INVITE) {
+            if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
                log::warn!("sunbird: open invite: {err}");
             }
          },
          Action::CheckUpdates => update::check_now(),
          Action::ApplyUpdates => update::apply(),
-         #[cfg(windows)]
-         Action::DiscordUpdate(step) => {
-            use crate::discord_update as discord;
-            match step {
-               DiscordStep::Check => discord::check(),
-               DiscordStep::Download => discord::download(),
-               DiscordStep::Cancel => discord::cancel(),
-               DiscordStep::Restart => discord::restart(),
-            }
+         Action::RestartSunbird => crate::restart_after_update(),
+         // Restarting exits the process, so it runs off Discord's UI thread.
+         Action::RestartWithoutPlugins => {
+            std::thread::spawn(crate::safe_mode::restart_without_plugins);
          },
+         #[cfg(windows)]
+         Action::DiscordUpdate(step) => general::run_discord_step(step),
          Action::RefreshCatalog => update::fetch_catalog(),
          Action::EditPluginCode(name) => {
             let Some(source) = phoenix_runtime::source(&name) else {
@@ -610,14 +669,14 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          Action::InstallFromFile => {
             std::thread::spawn(|| {
-               let Some((file_name, bytes)) = phoenix_ui_desktop::pick_js_file() else {
+               let Some((file_name, bytes)) = phoenix_ui_desktop::pick_plugin_file() else {
                   return;
                };
                match phoenix_runtime::install_file(&file_name, bytes) {
                   Ok(installed) => {
                      log::info!("sunbird settings: {installed} from {file_name}");
                      phoenix_ui_desktop::toast(&installed.to_string());
-                     crate::modal::force_redraw();
+                     crate::settings::refresh();
                   },
                   Err(err) => {
                      log::warn!("sunbird settings: install file {file_name}: {err}");
@@ -865,10 +924,18 @@ impl Style {
 // ---------------------------------------------------------------------------
 
 struct Builder {
-   sym: &'static GpuiSymbols,
+   sym:   &'static GpuiSymbols,
+   theme: chrome::Theme,
 }
 
 impl Builder {
+   fn new(sym: &'static GpuiSymbols) -> Self {
+      Self {
+         sym,
+         theme: chrome::Theme::live(),
+      }
+   }
+
    fn raw_div(&self) -> RawDiv {
       let mut d = RawDiv::zeroed();
       // SAFETY: constructs an empty GPUI `Div` into a buffer that fits it.
@@ -910,10 +977,7 @@ impl Builder {
 
    /// Rounded bordered card container matching Discord's native Settings cards.
    fn card(&self, gap_px: f32, pad_px: f32, radius_px: f32, border_alpha: f32) -> RawDiv {
-      let border = crate::mana_theme::color_to_hsla(
-         crate::mana_theme::sunbird_palette().border,
-         Some(border_alpha),
-      );
+      let border = chrome::Theme::alpha(self.theme.border, border_alpha);
       let mut d = self.v_stack(gap_px);
       self.style_div(&mut d, |s| {
          s.lengths(&s.at.border_widths, gpui_px(1.0));
@@ -977,10 +1041,7 @@ impl Builder {
 
    /// Subtle 1px horizontal divider line between sections or rows.
    fn divider(&self) -> RawDiv {
-      let border = crate::mana_theme::color_to_hsla(
-         crate::mana_theme::sunbird_palette().border,
-         Some(0.24),
-      );
+      let border = chrome::Theme::alpha(self.theme.border, 0.24);
       let mut d = self.raw_div();
       self.style_div(&mut d, |s| {
          s.length(s.at.border_widths[2], gpui_px(1.0));
@@ -1132,9 +1193,9 @@ impl Builder {
       checks: bool,
       clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
    ) -> (RawDiv, Option<RawDiv>) {
-      let pal = crate::mana_theme::sunbird_palette();
-      let text = crate::mana_theme::color_to_hsla(pal.text, None);
-      let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+      let pal = self.theme;
+      let text = pal.text;
+      let muted = pal.muted;
       let mut picker = self.h_row(8.0, true);
       self.input_surface(&mut picker);
       self.style_div(&mut picker, |s| s.length(s.at.size[0], fraction(0.5)));
@@ -1155,8 +1216,8 @@ impl Builder {
          s.lengths(&s.at.padding, gpui_px(4.0));
          s.length(s.at.size[0], fraction(0.5));
       });
-      let chosen_bg = crate::mana_theme::color_to_hsla(pal.accent, Some(0.18));
-      let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
+      let chosen_bg = chrome::Theme::alpha(pal.accent, 0.18);
+      let accent = pal.accent;
       for (at, &(label, chosen)) in options.iter().enumerate() {
          let Some(line) = self.text_line(label, if chosen { text } else { muted }, 14.0) else {
             continue;
@@ -1185,24 +1246,20 @@ impl Builder {
    /// Draws `div` like Discord's text inputs: the darkest surface, a subtle
    /// border, and rounded corners.
    fn input_surface(&self, div: &mut RawDiv) {
-      let pal = crate::mana_theme::sunbird_palette();
+      let theme = self.theme;
       self.style_div(div, |s| {
          s.lengths(&s.at.border_widths, gpui_px(1.0));
          s.lengths(&s.at.corner_radii, gpui_px(8.0));
          s.pad_xy(12.0, 10.0);
-         s.hsla(
-            s.at.border_color,
-            crate::mana_theme::color_to_hsla(pal.border, Some(0.6)),
-         );
-         s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_code, None));
+         s.hsla(s.at.border_color, chrome::Theme::alpha(theme.border, 0.6));
+         s.solid_background(theme.code);
       });
    }
 
    /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
    /// be drawn, running `action` when pressed.
    fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-      let pal = crate::mana_theme::sunbird_palette();
-      let color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+      let color = self.theme.muted;
       let mut button = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut button, |s| {
          s.lengths(&s.at.padding, gpui_px(4.0));
@@ -1264,12 +1321,12 @@ pub fn div_into_any_addr() -> Option<usize> {
 
 pub fn raw_div() -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.raw_div())
+   Some(Builder::new(sym).raw_div())
 }
 
 pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
    if let Some(sym) = SYMBOLS.get() {
-      Builder { sym }.style_div(div, f);
+      Builder::new(sym).style_div(div, f);
    }
 }
 
@@ -1290,7 +1347,7 @@ fn unset_refinement() -> Option<&'static [u8]> {
       .get_or_init(|| {
          let sym = SYMBOLS.get()?;
          // ponytail: leaks this one Div, nothing here drops a Div.
-         let mut div = Builder { sym }.raw_div();
+         let mut div = Builder::new(sym).raw_div();
          // SAFETY: `div_style_mut` returns the live Div's boxed
          // `StyleRefinement`, `style.bytes` long.
          unsafe {
@@ -1353,12 +1410,12 @@ pub fn hover_style(div: &mut RawDiv, id: &str, f: impl FnOnce(&Style)) -> bool {
 
 pub fn v_stack(gap_px: f32) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.v_stack(gap_px))
+   Some(Builder::new(sym).v_stack(gap_px))
 }
 
 pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.h_row(gap_px, space_between))
+   Some(Builder::new(sym).h_row(gap_px, space_between))
 }
 
 /// [`Builder::dropdown`] for pages built outside this module, whose
@@ -1371,7 +1428,7 @@ pub fn dropdown(
    clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
 ) -> Option<(RawDiv, Option<RawDiv>)> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.dropdown(chosen, open, options, checks, clickable))
+   Some(Builder::new(sym).dropdown(chosen, open, options, checks, clickable))
 }
 
 /// Shows the pointing hand over `div`, as over anything pressable.
@@ -1383,14 +1440,14 @@ pub fn push_div(parent: RawDiv, child: RawDiv) -> RawDiv {
    let Some(sym) = SYMBOLS.get() else {
       return parent;
    };
-   Builder { sym }.push_div(parent, child)
+   Builder::new(sym).push_div(parent, child)
 }
 
 pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
-   Builder { sym }.push_any(parent, child)
+   Builder::new(sym).push_any(parent, child)
 }
 
 pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
@@ -1529,25 +1586,18 @@ pub fn flex(div: RawDiv) -> Option<RawDiv> {
 /// An SVG registered at `path`, `size` square (a [`gpui_px`] or
 /// [`gpui_rems`] length) in `color`, or `None` where SVGs cannot be drawn.
 pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyElement> {
-   let builder = Builder {
-      sym: SYMBOLS.get()?,
-   };
+   let builder = Builder::new(SYMBOLS.get()?);
    Some(svg_icon(&builder, SVG.get()?, path, size, color))
 }
 
 /// Mana's `TextBlock`: `title` in its heading weight over `subtitle`.
 pub fn text_block(title: &str, subtitle: &str) -> Option<RawDiv> {
-   Some(
-      Builder {
-         sym: SYMBOLS.get()?,
-      }
-      .text_block(title, subtitle),
-   )
+   Some(Builder::new(SYMBOLS.get()?).text_block(title, subtitle))
 }
 
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {
    if let Some(sym) = SYMBOLS.get() {
-      Builder { sym }.write_any(div, sret);
+      Builder::new(sym).write_any(div, sret);
    }
 }
 
@@ -1567,7 +1617,7 @@ pub fn push_child(children: *mut c_void, element: &mut RawAnyElement) -> bool {
 pub fn div_any(div: RawDiv) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
-   Builder { sym }.write_any(div, any.as_mut_ptr());
+   Builder::new(sym).write_any(div, any.as_mut_ptr());
    // SAFETY: `Div::into_any_element` wrote the whole element.
    Some(unsafe { any.assume_init() })
 }
@@ -1666,7 +1716,7 @@ pub fn wrap_with_accessories(
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder { sym };
+   let b = Builder::new(sym);
 
    // SAFETY: takes ownership of the original rendered `AnyElement` out of
    // `sret`; we write the replacement `AnyElement` back into `sret` before
@@ -1803,6 +1853,151 @@ pub fn locate_svg(ix: &crate::located::LazyIndex<'_>) {
    };
    let _ = SVG.set(symbols);
    log::info!("desktop gpui: resolved Svg builders {found:x?}");
+}
+
+/// Mana's `Select` builders, resolved by [`locate_select`].
+struct SelectSymbols {
+   new:         SelectNewFn,
+   options:     SelectMoveFn,
+   value:       SelectMoveFn,
+   into_any:    SelectIntoAnyFn,
+   option_new:  OptionNewFn,
+   option_push: OptionPushFn,
+   on_change:   usize,
+}
+
+type RawSelect = Scratch<{ layout::SCRATCH_CAP }>;
+/// A `Vec` or `String`: capacity, pointer, length.
+type RawVec = [usize; 3];
+type SelectNewFn = unsafe extern "C" fn(*mut RawSelect, *const u8, usize) -> *mut RawSelect;
+/// `options` and `value`, each moving `self` and its `RawVec` argument in.
+type SelectMoveFn =
+   unsafe extern "C" fn(*mut RawSelect, *mut RawSelect, *mut RawVec) -> *mut RawSelect;
+type SelectIntoAnyFn =
+   unsafe extern "C" fn(*mut RawAnyElement, *mut RawSelect, *const c_void) -> *mut RawAnyElement;
+type OptionNewFn =
+   unsafe extern "C" fn(*mut RawSelect, *const u8, usize, *mut SharedString) -> *mut RawSelect;
+type OptionPushFn = unsafe extern "C" fn(*mut RawVec, *mut RawSelect);
+
+static SELECT: OnceLock<SelectSymbols> = OnceLock::new();
+
+/// Resolves Mana's `Select`, after [`locate()`]. Without it selects stay our
+/// own dropdown.
+pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
+   let located = crate::located::get("select::select", || select::select(ix)).and_then(|s| {
+      Ok(select::Select {
+         new: sret_wrap(s.new)?,
+         options: sret_wrap(s.options)?,
+         value: sret_wrap(s.value)?,
+         into_any: sret_wrap(s.into_any)?,
+         option_new: sret_wrap(s.option_new)?,
+         ..s
+      })
+   });
+   let found = match located {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("desktop gpui: {err}, selects stay Sunbird's");
+         return;
+      },
+   };
+   if found.size > layout::SCRATCH_CAP || found.option_size > layout::SCRATCH_CAP {
+      log::warn!("desktop gpui: Select is {:#x} bytes, over {:#x}", found.size, layout::SCRATCH_CAP);
+      return;
+   }
+   // SAFETY: decoded from the devtools Krisp picker, which calls them with
+   // these Rust-ABI signatures.
+   let symbols = unsafe {
+      SelectSymbols {
+         new:         std::mem::transmute::<usize, SelectNewFn>(found.new),
+         options:     std::mem::transmute::<usize, SelectMoveFn>(found.options),
+         value:       std::mem::transmute::<usize, SelectMoveFn>(found.value),
+         into_any:    std::mem::transmute::<usize, SelectIntoAnyFn>(found.into_any),
+         option_new:  std::mem::transmute::<usize, OptionNewFn>(found.option_new),
+         option_push: std::mem::transmute::<usize, OptionPushFn>(found.option_push),
+         on_change:   found.on_change,
+      }
+   };
+   let _ = SELECT.set(symbols);
+   log::info!("desktop gpui: resolved Select builders {found:x?}");
+}
+
+/// A native Mana `Select` over `labels`, showing `chosen`, whose `on_change`
+/// calls `vtbl` with `action_id` and the picked option's index as its value.
+pub fn native_select(
+   id: &str,
+   labels: &[&str],
+   chosen: Option<usize>,
+   vtbl: *const RcFnVtbl,
+   action_id: u64,
+) -> Option<RawAnyElement> {
+   let sel = SELECT.get()?;
+   let sym = SYMBOLS.get()?;
+   let rc_ptr = alloc_rc_u64(action_id)?;
+   let id = intern(id);
+   let mut options: RawVec = [0, align_of::<u64>(), 0];
+   for (at, label) in labels.iter().enumerate() {
+      let value = intern(&at.to_string());
+      let mut label = SharedString::from_str(label);
+      let mut option = RawSelect::zeroed();
+      // SAFETY: builds a `SelectOption` in a buffer `locate_select` checked
+      // fits it, moving `label` in, then moves it onto the end of `options`,
+      // which Discord's own `push` grows.
+      unsafe {
+         (sel.option_new)(&raw mut option, value.as_ptr(), value.len(), &raw mut label);
+         (sel.option_push)(&raw mut options, &raw mut option);
+      }
+   }
+   // `Option<String>`, `None` in the capacity's niche.
+   let mut value: RawVec = match chosen {
+      Some(at) => {
+         let text = at.to_string();
+         let buf = host_alloc(text.len(), 1)?;
+         // SAFETY: `buf` holds `text.len()` bytes from Discord's allocator, so
+         // the `String` Discord takes frees it.
+         unsafe { ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len()) };
+         [text.len(), buf as usize, text.len()]
+      },
+      None => [1 << 63, 0, 0],
+   };
+   let mut a = RawSelect::zeroed();
+   let mut b = RawSelect::zeroed();
+   // SAFETY: each builder moves the `Select` from one buffer that fits it into
+   // the other; `options` and `value` move their allocations in.
+   unsafe {
+      (sel.new)(&raw mut a, id.as_ptr(), id.len());
+      (sel.options)(&raw mut b, &raw mut a, &raw mut options);
+      (sel.value)(&raw mut a, &raw mut b, &raw mut value);
+   }
+   // The default `on_change` is `None`, which owns nothing.
+   a.put(sel.on_change, rc_ptr);
+   a.put(sel.on_change + 8, vtbl);
+   let mut out = MaybeUninit::<RawAnyElement>::uninit();
+   // SAFETY: moves the `Select` into a 32-byte `AnyElement`.
+   unsafe {
+      (sel.into_any)(out.as_mut_ptr(), &raw mut a, sym.caller_loc);
+      Some(out.assume_init())
+   }
+}
+
+/// The text of a `SharedString` Discord lends a callback.
+///
+/// # Safety
+/// `ss` points to a live `SharedString`.
+pub unsafe fn shared_str(ss: *const SharedString) -> Option<String> {
+   // SAFETY: the caller's `SharedString`, whose tag says where its bytes are.
+   let bytes = unsafe {
+      let ss = &*ss;
+      match ss.tag {
+         SharedString::STATIC => slice::from_raw_parts(ss.ptr, ss.len),
+         SharedString::ARC => slice::from_raw_parts(ss.ptr.add(16), ss.len),
+         len @ 0..SharedString::STATIC => {
+            slice::from_raw_parts(ptr::from_ref(ss).cast::<u8>().add(1), len.into())
+         },
+         _ => return None,
+      }
+   };
+   str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 /// GPUI's `Img` builders, resolved by [`locate_img`].
@@ -2064,7 +2259,7 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
    if div.is_null() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder { sym };
+   let b = Builder::new(sym);
    let mut row = inline_row(&b, pieces, 13.0);
    if lead > 0.0 {
       b.style_div(&mut row, |s| s.length(s.at.padding[3], gpui_px(lead)));
@@ -2100,7 +2295,7 @@ pub fn wrap_with_rows(
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() || rows.is_empty() {
       return false;
    }
-   let b = Builder { sym };
+   let b = Builder::new(sym);
    let mut outer = b.v_stack(6.0);
    if drawn {
       // SAFETY: takes the rendered element out of `sret`; a replacement or
@@ -2129,7 +2324,7 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
    if slot.is_null() || sym.div_push_any.is_none() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder { sym };
+   let b = Builder::new(sym);
    let mut row = b.h_row(gap, false);
    if !start.is_empty() {
       row = b.push_div(row, inline_row(&b, start, 13.0));
@@ -2193,24 +2388,23 @@ const DESKTOP_FULL: &[&str] = &[
 
 const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
 
-const MOBILE_ONLY: &[&str] = &["taptap", "example"];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DesktopCompat {
    Full,
    Partial,
-   MobileOnly,
+   Unsupported,
    Unverified,
 }
 
 impl DesktopCompat {
-   fn of(name: &str) -> Self {
-      if DESKTOP_FULL.contains(&name) {
+   fn of(name: &str, platform: &phoenix_runtime::PluginPlatform) -> Self {
+      if !platform.supported() {
+         Self::Unsupported
+      } else if !matches!(platform, phoenix_runtime::PluginPlatform::All) || DESKTOP_FULL.contains(&name)
+      {
          Self::Full
       } else if DESKTOP_PARTIAL.contains(&name) {
          Self::Partial
-      } else if MOBILE_ONLY.contains(&name) {
-         Self::MobileOnly
       } else {
          Self::Unverified
       }
@@ -2220,7 +2414,7 @@ impl DesktopCompat {
       match self {
          Self::Full => None,
          Self::Partial => Some("Partial Desktop"),
-         Self::MobileOnly => Some("Mobile Only"),
+         Self::Unsupported => Some("Unsupported"),
          Self::Unverified => Some("Unverified"),
       }
    }
@@ -2232,7 +2426,7 @@ impl DesktopCompat {
          // Warm amber
          Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
          // Soft violet/purple — distinct from neutral buttons and red Remove
-         Self::MobileOnly => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
+         Self::Unsupported => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
          // Soft sky blue
          Self::Unverified => Some(([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0])),
       }
@@ -2249,7 +2443,7 @@ pub fn render_sunbird_page(
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
-   let b = Builder { sym };
+   let b = Builder::new(sym);
 
    ACTIONS
       .lock()
@@ -2260,152 +2454,10 @@ pub fn render_sunbird_page(
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-
    let plugins = phoenix_runtime::plugins();
-   let enabled_count = plugins.iter().filter(|p| p.state.is_on()).count();
-
-   let mut root = b.v_stack(16.0);
-
-   // Keep page navigation available when the native category cannot be decoded.
-   root = b.push_div(root, render_header(&b, plugins.len(), enabled_count));
-
-   if !crate::settings::has_sidebar_pages() {
-      let mut tab_bar = b.h_row(8.0, false);
-      for tab in Tab::ALL {
-         let variant = if ui.tab == tab {
-            BtnVariant::Primary
-         } else {
-            BtnVariant::Secondary
-         };
-         tab_bar = b.push_button(
-            tab_bar,
-            tab.id(),
-            tab.title(),
-            variant,
-            BtnSize::Small,
-            Action::SetTab(tab),
-         );
-      }
-      root = b.push_div(root, tab_bar);
-      root = b.push_div(root, b.divider());
-   }
-
-   // 2. Active Category Content
-   match ui.tab {
-      Tab::Plugins => {
-         let search = crate::modal::search_field(app, window);
-         root = render_plugins_tab(&b, root, &plugins, &ui, search);
-      },
-      Tab::Catalog => {
-         let search = crate::modal::search_field(app, window);
-         let installed: HashSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
-         root = render_catalog_tab(&b, root, &installed, &ui, search);
-      },
-      Tab::General => {
-         root = render_general_tab(&b, root);
-      },
-      Tab::Updater => {
-         root = b.push_div(root, updates_card(&b));
-      },
-   }
-
-   b.write_any(root, sret);
+   page::render(&b, &ui, &plugins, sret, window, app);
    true
 }
-
-/// The page's header card: which Sunbird this is, what state it is in, and the
-/// two actions that matter on every tab.
-fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
-   let danger = crate::mana_theme::color_to_hsla(pal.danger, None);
-   let positive = crate::mana_theme::color_to_hsla(pal.positive, None);
-
-   let mut header = b.card(10.0, 16.0, 10.0, 0.20);
-
-   let mut top = b.h_row(12.0, true);
-   let mut names = b.v_stack(4.0);
-   let counts = if total == 0 {
-      format!("v{} · No plugins installed yet", update::VERSION)
-   } else {
-      format!("v{} · {enabled} of {total} plugins on", update::VERSION)
-   };
-   // The styled lines need optional symbols; a build without them still names
-   // Sunbird and its version through the required text block.
-   match (
-      b.text_line_weighted("Sunbird", text, 22.0, Some(600.0)),
-      b.text_line(&counts, muted, 14.0),
-   ) {
-      (Some(title), Some(sub)) => {
-         names = b.push_div(names, title);
-         names = b.push_div(names, sub);
-      }
-      _ => names = b.push_div(names, b.text_block("Sunbird", &counts)),
-   }
-   top = b.push_div(top, names);
-
-   let mut actions = b.h_row(8.0, false);
-   actions = b.push_button(
-      actions,
-      "sunbird-header-reload",
-      "Reload All",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::ReloadAll,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-header-devtools",
-      "DevTools",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::OpenDevTools,
-   );
-   top = b.push_div(top, actions);
-   header = b.push_div(header, top);
-
-   // What is wrong or waiting, then where the console is. A healthy build shows
-   // only the console chip, so the row never crowds the title.
-   let mut chips = b.h_row(8.0, false);
-   let failed = crate::health::snapshot().feature_failures().len();
-   if failed > 0 {
-      let plural = if failed == 1 { "patch" } else { "patches" };
-      let label = format!("{failed} {plural} off on this Discord build");
-      if let Some(chip) = b.chip(&label, danger, 0.16) {
-         chips = b.push_div(chips, chip);
-      }
-   }
-   let waiting = update::found().is_some_and(|found| {
-      found.loader.is_some() || !found.plugins.is_empty()
-   });
-   if waiting
-      && let Some(chip) = b.chip("Update available", positive, 0.16)
-   {
-      chips = b.push_div(chips, chip);
-   }
-   let console = format!("DevTools: {}", phoenix_ui_desktop::DEVTOOLS_SHORTCUT);
-   if let Some(chip) = b.chip(&console, accent, 0.10) {
-      chips = b.push_div(chips, chip);
-   }
-   b.push_div(header, chips)
-}
-
-/// Settings' gear, for a card whose plugin has settings.
-const GEAR_SVG: &str =
-   "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
-    d=\"M19.90 9.81 L22.64 10.17 L22.64 13.83 L19.90 14.19 L19.13 16.04 L20.82 18.23 L18.23 20.82 \
-    L16.04 19.13 L14.19 19.90 L13.83 22.64 L10.17 22.64 L9.81 19.90 L7.96 19.13 L5.77 20.82 L3.18 \
-    18.23 L4.87 16.04 L4.10 14.19 L1.36 13.83 L1.36 10.17 L4.10 9.81 L4.87 7.96 L3.18 5.77 L5.77 \
-    3.18 L7.96 4.87 L9.81 4.10 L10.17 1.36 L13.83 1.36 L14.19 4.10 L16.04 4.87 L18.23 3.18 L20.82 \
-    5.77 L19.13 7.96Z M12 8.6 A3.4 3.4 0 1 0 12 15.4 A3.4 3.4 0 1 0 12 8.6Z\"/></svg>";
-
-/// An `i` in a ring, for a card whose plugin has only details.
-const INFO_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
-                        fill-rule=\"evenodd\" d=\"M12 2 A10 10 0 1 0 12 22 A10 10 0 1 0 12 2Z M12 \
-                        3.8 A8.2 8.2 0 1 1 12 20.2 A8.2 8.2 0 1 1 12 3.8Z M10.9 10.5 H13.1 V17 \
-                        H10.9Z M12 6.4 A1.35 1.35 0 1 0 12 9.1 A1.35 1.35 0 1 0 12 6.4Z\"/></svg>";
 
 impl PluginFilter {
    const fn label(self) -> &'static str {
@@ -2431,15 +2483,15 @@ impl CatalogGroup {
          None => "Show All",
          Some(Self::Desktop) => "Desktop Ready",
          Some(Self::Partial) => "Partial Desktop Support",
-         Some(Self::Other) => "Mobile Only & Unverified",
+         Some(Self::Other) => "Unsupported & Unverified",
       }
    }
 
-   fn of(name: &str) -> Self {
-      match DesktopCompat::of(name) {
+   fn of(item: &Listed) -> Self {
+      match DesktopCompat::of(&item.name, &item.platform) {
          DesktopCompat::Full => Self::Desktop,
          DesktopCompat::Partial => Self::Partial,
-         DesktopCompat::MobileOnly | DesktopCompat::Unverified => Self::Other,
+         DesktopCompat::Unsupported | DesktopCompat::Unverified => Self::Other,
       }
    }
 }
@@ -2457,1031 +2509,39 @@ fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
       .all(|word| text.contains(word) || compact.contains(word))
 }
 
-/// "Filters", the search box and the dropdown with `actions` beside it, and
-/// the dropdown's menu while it is open. Returns what the box holds.
-fn render_filters(
-   b: &Builder,
-   mut root: RawDiv,
-   search: Option<crate::modal::PageField>,
-   dropdown: &Dropdown,
-   actions: RawDiv,
-) -> (RawDiv, String) {
-   let pal = crate::mana_theme::sunbird_palette();
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   if let Some(label) = b.text_line("Filters", text, 16.0) {
-      root = b.push_div(root, label);
-   }
-
-   let mut query = String::new();
-   if let Some(mut field) = search {
-      let mut wrap = b.raw_div();
-      b.style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
-      if b.push_any(&mut wrap, &mut field.element) {
-         root = b.push_div(root, wrap);
-         query = field.text;
-      }
-   }
-
-   let mut controls = b.h_row(12.0, true);
-   let labels: Vec<(&str, bool)> = dropdown
-      .options
-      .iter()
-      .map(|&(label, chosen, _)| (label, chosen))
-      .collect();
-   let (picker, menu) = b.dropdown(dropdown.label, dropdown.open, &labels, false, |div, at| {
-      let action = at.map_or_else(
-         || dropdown.toggle.clone(),
-         |at| dropdown.options[at].2.clone(),
-      );
-      b.clickable(div, action)
-   });
-   controls = b.push_div(controls, picker);
-   controls = b.push_div(controls, actions);
-   root = b.push_div(root, controls);
-   if let Some(menu) = menu {
-      root = b.push_div(root, menu);
-   }
-   (root, query)
-}
-
-/// A dropdown under the search box: its label, whether its menu shows, and
-/// each option with whether it is the chosen one.
-struct Dropdown {
-   label:   &'static str,
-   open:    bool,
-   toggle:  Action,
-   options: Vec<(&'static str, bool, Action)>,
-}
-
-/// `cards` two to a row under a "`title` (count)" label, or `empty` when there
-/// are none.
-fn render_grid(
-   b: &Builder,
-   mut root: RawDiv,
-   title: &str,
-   cards: Vec<RawDiv>,
-   empty: &str,
-) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   if let Some(label) = b.text_line(&format!("{title} ({})", cards.len()), text, 16.0) {
-      root = b.push_div(root, label);
-   }
-   if cards.is_empty() {
-      let mut box_div = b.card(8.0, 16.0, 8.0, 0.18);
-      box_div = b.push_div(box_div, b.text_block("Nothing here", empty));
-      return b.push_div(root, box_div);
-   }
-   let mut grid = b.v_stack(12.0);
-   let mut cards = cards.into_iter();
-   while let Some(first) = cards.next() {
-      let mut row = chain(b.sym.div_flex, b.raw_div());
-      b.style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_px(12.0)));
-      row = b.push_div(row, first);
-      if let Some(second) = cards.next() {
-         row = b.push_div(row, second);
-      } else {
-         // An empty half keeps a lone last card as wide as the others.
-         let mut spacer = b.raw_div();
-         b.style_div(&mut spacer, |s| s.length(s.at.size[0], fraction(0.5)));
-         row = b.push_div(row, spacer);
-      }
-      grid = b.push_div(grid, row);
-   }
-   b.push_div(root, grid)
-}
-
-/// A half-width card: `title` with `badge` and `controls` at its right, and
-/// `desc` under them across the whole card.
-fn grid_card(
-   b: &Builder,
-   title: &str,
-   desc: &str,
-   badge: Option<RawDiv>,
-   controls: RawDiv,
-) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let mut card = b.v_stack(4.0);
-   b.style_div(&mut card, |s| {
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
-      s.lengths(&s.at.padding, gpui_px(12.0));
-      s.length(s.at.padding[0], gpui_px(8.0));
-      s.hsla(
-         s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.border, Some(0.24)),
-      );
-      // A faint tint of the text color lifts the card off whatever the theme
-      // paints behind it, where a solid surface gray clashed with dark themes.
-      s.solid_background(crate::mana_theme::color_to_hsla(pal.text, Some(0.03)));
-      s.length(s.at.size[0], fraction(0.5));
-      // Flex items keep their content's width unless allowed below it, which
-      // pushed the pair past the page and the text past the controls.
-      s.length(s.at.min_size[0], gpui_px(0.0));
-   });
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   // Without text elements the title and description stay one Mana block
-   // beside the controls.
-   let (mut head, body) = match (
-      b.text_line_weighted(title, text, 16.0, Some(600.0)),
-      b.text_line(desc, muted, 14.0).filter(|_| !desc.is_empty()),
-   ) {
-      (Some(head), body) => (head, body),
-      (None, _) => (b.text_block(title, desc), None),
-   };
-   b.style_div(&mut head, |s| {
-      s.length(s.at.min_size[0], gpui_px(0.0));
-      s.float(s.at.flex_shrink, 1.0);
-   });
-   let mut corner = b.h_row(8.0, false);
-   b.style_div(&mut corner, |s| s.float(s.at.flex_shrink, 0.0));
-   if let Some(badge) = badge {
-      corner = b.push_div(corner, badge);
-   }
-   let row = b.push_div(b.h_row(12.0, true), head);
-   card = b.push_div(card, b.push_div(row, b.push_div(corner, controls)));
-   match body {
-      Some(body) => b.push_div(card, body),
-      None => card,
-   }
-}
-
-/// The filters, then the plugins as a grid of cards. A card's gear or info
-/// icon opens its modal.
-fn render_plugins_tab(
-   b: &Builder,
-   root: RawDiv,
-   plugins: &[phoenix_runtime::PluginInfo],
-   ui: &UiState,
-   search: Option<crate::modal::PageField>,
-) -> RawDiv {
-   let mut actions = b.h_row(6.0, false);
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-install-url",
-      "+ URL",
-      BtnVariant::Primary,
-      BtnSize::Small,
-      Action::OpenInstallUrl,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-install-file",
-      "+ File...",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::InstallFromFile,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-reload-all",
-      "Reload All",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::ReloadAll,
-   );
-   let filters = [
-      PluginFilter::All,
-      PluginFilter::Enabled,
-      PluginFilter::Disabled,
-   ];
-   let dropdown = Dropdown {
-      label:   ui.filter.label(),
-      open:    ui.filter_open,
-      toggle:  Action::ToggleFilterMenu,
-      options: filters
-         .into_iter()
-         .map(|filter| {
-            (
-               filter.label(),
-               filter == ui.filter,
-               Action::SetFilter(filter),
-            )
-         })
-         .collect(),
-   };
-   let (root, query) = render_filters(b, root, search, &dropdown, actions);
-
-   let cards = plugins
-      .iter()
-      .filter(|plugin| {
-         ui.filter.keeps(plugin)
-            && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
-      })
-      .map(|plugin| plugin_card(b, plugin))
-      .collect();
-   let empty = if plugins.is_empty() {
-      "Open Plugin Catalog to install plugins."
-   } else {
-      "No plugins match the current filters."
-   };
-   render_grid(b, root, "Plugins", cards, empty)
-}
-
-/// A plugin's card: its name and description, the gear or info icon, and its
-/// switch.
-fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
-   let mut desc = plugin.header.description.clone().unwrap_or_default();
-   // The modal shows the whole error; a stack trace would stretch the card.
-   if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
-      if !desc.is_empty() {
-         desc.push_str(" · ");
-      }
-      desc.push_str("Error: ");
-      desc.push_str(err);
-   }
-   let mut controls = b.h_row(8.0, false);
-   let (svg, fallback) = if plugin.settings.is_empty() {
-      (INFO_SVG, "i")
-   } else {
-      (GEAR_SVG, "\u{2699}")
-   };
-   if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
-      controls = b.push_div(controls, icon);
-   }
-   controls = b.push_div(
-      controls,
-      b.switch_row(
-         &format!("sunbird-plugin-{}", plugin.name),
-         "",
-         None,
-         plugin.state.is_on(),
-         Action::TogglePlugin(plugin.name.clone()),
-      ),
-   );
-   let badge = b.compat_badge(DesktopCompat::of(&plugin.name));
-   grid_card(b, &plugin.name, &desc, badge, controls)
-}
-
-/// The filters, then the site's plugins as a grid of cards, each with its
-/// install button.
-fn render_catalog_tab(
-   b: &Builder,
-   mut root: RawDiv,
-   installed: &HashSet<String>,
-   ui: &UiState,
-   search: Option<crate::modal::PageField>,
-) -> RawDiv {
-   let actions = b.push_button(
-      b.h_row(6.0, false),
-      "sunbird-catalog-refresh",
-      "Refresh",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::RefreshCatalog,
-   );
-   let groups = [
-      None,
-      Some(CatalogGroup::Desktop),
-      Some(CatalogGroup::Partial),
-      Some(CatalogGroup::Other),
-   ];
-   let dropdown = Dropdown {
-      label:   CatalogGroup::label(ui.catalog_filter),
-      open:    ui.catalog_filter_open,
-      toggle:  Action::ToggleCatalogFilterMenu,
-      options: groups
-         .into_iter()
-         .map(|group| {
-            (
-               CatalogGroup::label(group),
-               group == ui.catalog_filter,
-               Action::SetCatalogFilter(group),
-            )
-         })
-         .collect(),
-   };
-   let (filtered_root, query) = render_filters(b, root, search, &dropdown, actions);
-   root = filtered_root;
-
-   let catalog = update::catalog();
-   if matches!(catalog, Catalog::Unfetched) {
-      update::fetch_catalog();
-   }
-   let items = match catalog {
-      Catalog::Unfetched | Catalog::Loading => {
-         let mut box_div = b.card(8.0, 14.0, 8.0, 0.18);
-         box_div = b.push_div(
-            box_div,
-            b.text_block(
-               "Fetching catalog...",
-               "Loading official plugins from assets.sunbird.tools.",
-            ),
-         );
-         return b.push_div(root, box_div);
-      },
-      Catalog::Failed(err) => {
-         let mut box_div = b.card(8.0, 14.0, 8.0, 0.22);
-         box_div = b.push_div(
-            box_div,
-            b.action_row(
-               "sunbird-catalog-retry",
-               "Could not reach catalog",
-               &err,
-               "Retry",
-               BtnVariant::Primary,
-               BtnSize::Small,
-               Action::RefreshCatalog,
-            ),
-         );
-         return b.push_div(root, box_div);
-      },
-      Catalog::Loaded(items) => items,
-   };
-
-   let cards = items
-      .iter()
-      .filter(|item| {
-         ui.catalog_filter
-            .is_none_or(|group| CatalogGroup::of(&item.name) == group)
-            && matches_query(&item.name, Some(&item.description), &query)
-      })
-      .map(|item| catalog_card(b, item, installed.contains(&item.name)))
-      .collect();
-   render_grid(
-      b,
-      root,
-      "Plugins",
-      cards,
-      "No plugins match the current filters.",
-   )
-}
-
-/// A site plugin's card: its name, description and note, and its install
-/// button after its desktop support tag.
-fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
-   let mut desc = item.description.clone();
-   if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
-      desc.push_str(" · Note: ");
-      desc.push_str(note);
-   }
-   let controls = b.push_button(
-      b.h_row(0.0, false),
-      &format!("sunbird-cat-{}", item.name),
-      if installed { "Reinstall" } else { "Install" },
-      if installed {
-         BtnVariant::Secondary
-      } else {
-         BtnVariant::Primary
-      },
-      BtnSize::Small,
-      Action::InstallCatalog(item.name.clone()),
-   );
-   let badge = b.compat_badge(DesktopCompat::of(&item.name));
-   grid_card(b, &item.name, &desc, badge, controls)
-}
-
-/// The page the last gear or info icon opened and its plugin, rebuilt after
-/// each change on it.
-static PLUGIN_PAGE: Mutex<Option<(u64, String)>> = Mutex::new(None);
-/// The plugin and setting key whose dropdown is open on a plugin's page.
-static OPEN_SELECT: Mutex<OpenSelect> = Mutex::new(OpenSelect {
-   opened: 0,
-   select: None,
-});
-
-struct OpenSelect {
-   /// Counts plugin pages opened, so a toggle queued on a closed page does
-   /// not open a dropdown on the next one.
-   opened: u64,
-   select: Option<(String, String)>,
-}
-
-fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
-   // Without text elements every label and option on the page would be blank.
-   if !supports_accessories() {
-      log::warn!("desktop plugin page: GPUI text elements unavailable, not opening {name}");
-      return;
-   }
-   crate::modal::refill_page_fields();
-   {
-      let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-      open.opened += 1;
-      open.select = None;
-   }
-   if let Some(spec) = plugin_page(name) {
-      crate::modal::prime_page(&spec, app, window);
-      *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
-         Some((crate::modal::open_page(spec), name.to_owned()));
-   }
-}
-
-/// The open plugin page's id, if it is `name`'s. A press handled after
-/// another plugin's page opened must leave that page alone.
-fn plugin_page_id(name: &str) -> Option<u64> {
-   PLUGIN_PAGE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .filter(|(_, owner)| owner == name)
-      .map(|(id, _)| *id)
-}
-
-/// Shows `name`'s page again with what changed, and the cards under it.
-fn refresh_plugin_page(name: &str) {
-   if let (Some(id), Some(spec)) = (plugin_page_id(name), plugin_page(name)) {
-      crate::modal::replace_page(id, spec);
-   }
-   crate::modal::force_redraw();
-}
-
-fn page_button(
-   label: &str,
-   primary: bool,
-   on_press: impl Fn() + Send + Sync + 'static,
-) -> ModalButton {
-   ModalButton {
-      label: label.to_owned(),
-      danger: false,
-      primary,
-      on_press: Arc::new(on_press),
-   }
-}
-
-/// A plugin's modal: what it is and reaches, its actions, and its settings
-/// while it is on.
-fn plugin_page(name: &str) -> Option<PageModalSpec> {
-   let plugin = phoenix_runtime::plugins()
-      .into_iter()
-      .find(|p| p.name == name)?;
-   let mut sections = Vec::new();
-   if let Some(desc) = &plugin.header.description {
-      sections.push(ModalSection::Text {
-         title: None,
-         text:  desc.clone(),
-      });
-   }
-
-   let mut about = Vec::new();
-   match (&plugin.header.version, &plugin.header.author) {
-      (Some(version), Some(author)) => about.push(format!("v{version} by {author}")),
-      (Some(version), None) => about.push(format!("v{version}")),
-      (None, Some(author)) => about.push(format!("By {author}")),
-      (None, None) => {},
-   }
-   if plugin.permissions.is_empty() {
-      about.push("No permissions".to_owned());
-   } else {
-      let labels = plugin
-         .permissions
-         .iter()
-         .map(|permission| permission.label());
-      about.push(format!("Reaches {}", labels.collect::<Vec<_>>().join(", ")));
-   }
-   match DesktopCompat::of(&plugin.name) {
-      DesktopCompat::Full => {},
-      DesktopCompat::Partial => about.push("Partial desktop support".to_owned()),
-      DesktopCompat::MobileOnly => {
-         about.push("Targets mobile UI; may not work on desktop".to_owned());
-      },
-      DesktopCompat::Unverified => about.push("Unverified on desktop".to_owned()),
-   }
-   if let Some(err) = plugin.state.error() {
-      about.push(format!("Error: {err}"));
-   }
-   sections.push(ModalSection::Text {
-      title: Some("About".to_owned()),
-      text:  about.join("\n"),
-   });
-
-   let mut actions = Vec::new();
-   // A wasm plugin has no JS source to edit.
-   if !phoenix_runtime::runs_wasm(&plugin.name) {
-      let owned = plugin.name.clone();
-      actions.push(page_button("Edit Code", false, move || {
-         // Edit Code does not touch the GPUI window or app context.
-         run(Action::EditPluginCode(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
-      }));
-   }
-
-   if plugin.state.is_on() && plugin.installed {
-      let owned = plugin.name.clone();
-      actions.push(page_button("Reload", false, move || {
-         phoenix_runtime::reload(&owned);
-         refresh_plugin_page(&owned);
-      }));
-   }
-
-   if !plugin.state.is_on() && plugin.installed {
-      let owned = plugin.name.clone();
-      actions.push(ModalButton {
-         label:    "Remove".to_owned(),
-         danger:   true,
-         primary:  false,
-         on_press: Arc::new(move || {
-            // Removing a plugin does not touch the GPUI window or app context.
-            run(Action::UninstallPlugin(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
-            if let Some(id) = plugin_page_id(&owned) {
-               crate::modal::close_page(id);
-            }
-         }),
-      });
-   }
-
-   sections.push(ModalSection::Footer(actions));
-
-   if plugin.settings.is_empty() {
-      return Some(PageModalSpec {
-         title: plugin.name,
-         sections,
-      });
-   }
-   if !plugin.state.is_on() {
-      sections.push(ModalSection::Text {
-         title: Some("Settings".to_owned()),
-         text:  "Turn the plugin on to change them.".to_owned(),
-      });
-      return Some(PageModalSpec {
-         title: plugin.name,
-         sections,
-      });
-   }
-   for setting in &plugin.settings {
-      sections.push(setting_section(&plugin.name, setting));
-   }
-   Some(PageModalSpec {
-      title: plugin.name,
-      sections,
-   })
-}
-
-/// One setting on a plugin's modal. Each change shows the page again.
-fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
-   let title = |shown: Option<&str>| {
-      let mut line = setting.title.clone();
-      for part in [setting.description.as_deref(), shown]
-         .into_iter()
-         .flatten()
-      {
-         if !part.is_empty() {
-            line.push_str(" · ");
-            line.push_str(part);
-         }
-      }
-      Some(line)
-   };
-   let (plugin, key) = (plugin.to_owned(), setting.key.clone());
-   match &setting.control {
-      Control::Switch(checked) => {
-         ModalSection::Switch {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            checked:     *checked,
-            on_toggle:   Arc::new(move |on| {
-               phoenix_runtime::set_setting(&plugin, &key, Chosen::Switch(on));
-               refresh_plugin_page(&plugin);
-            }),
-         }
-      },
-      Control::Select { options, chosen } => {
-         select_section(&plugin, &key, setting, options, Picked::One(chosen))
-      },
-      Control::Multi { options, chosen } => {
-         select_section(&plugin, &key, setting, options, Picked::Many(chosen))
-      },
-      Control::Button => {
-         ModalSection::Buttons {
-            title:   setting.description.clone(),
-            buttons: vec![page_button(&setting.title, false, move || {
-               phoenix_runtime::press(&plugin, &key);
-            })],
-         }
-      },
-      Control::Text(value) => {
-         ModalSection::Field {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.clone(),
-            multiline:   setting.multiline,
-            on_change:   Arc::new(move |text| {
-               phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(text));
-            }),
-         }
-      },
-      Control::Number(value) => {
-         ModalSection::Field {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.to_string(),
-            multiline:   false,
-            // Text that is not a number yet waits for the next change.
-            on_change:   Arc::new(move |text| {
-               if let Ok(number) = text.trim().parse::<f64>()
-                  && number.is_finite()
-               {
-                  phoenix_runtime::set_setting(&plugin, &key, Chosen::Number(number));
-               }
-            }),
-         }
-      },
-      // A secret is never drawn, so it is typed into the editor, which starts
-      // empty.
-      Control::Secret(value) => {
-         let shown = if value.is_empty() { "not set" } else { "set" };
-         let reopen = plugin.clone();
-         let field = SettingField {
-            plugin,
-            key,
-            title: setting.title.clone(),
-            // Closing the editor brings the page back, still showing the old
-            // value.
-            then: Some(Arc::new(move || refresh_plugin_page(&reopen))),
-         };
-         ModalSection::Buttons {
-            title:   title(Some(shown)),
-            buttons: vec![page_button("Edit", false, move || {
-               crate::modal::open_setting_editor(field.clone());
-            })],
-         }
-      },
-   }
-}
-
-/// A muted heading above a card, so a long tab reads as groups.
-fn section_title(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   if let Some(label) = b.text_line_weighted(title, muted, 13.0, Some(600.0)) {
-      root = b.push_div(root, label);
-   }
-   root
-}
-
-/// What a select (one value) or multiselect (any number) setting holds.
-#[derive(Clone, Copy)]
-enum Picked<'a> {
-   One(&'a str),
-   Many(&'a [String]),
-}
-
-impl Picked<'_> {
-   fn has(self, value: &str) -> bool {
-      match self {
-         Self::One(chosen) => chosen == value,
-         Self::Many(chosen) => chosen.iter().any(|picked| picked == value),
-      }
-   }
-}
-
-/// A select or multiselect setting as a dropdown, open while [`OPEN_SELECT`]
-/// names it. A multiselect's menu stays open while options are ticked.
-fn select_section(
-   plugin: &str,
-   key: &str,
-   setting: &phoenix_runtime::Setting,
-   options: &[phoenix_runtime::Choice],
-   picked: Picked<'_>,
-) -> ModalSection {
-   let this = (plugin.to_owned(), key.to_owned());
-   let (opened, open) = {
-      let open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-      (open.opened, open.select.as_ref() == Some(&this))
-   };
-   let labels: Vec<&str> = options
-      .iter()
-      .filter(|option| picked.has(&option.value))
-      .map(|option| option.label.as_str())
-      .collect();
-   let shown = match (picked, labels.as_slice()) {
-      (Picked::One(chosen), []) => chosen.to_owned(),
-      (Picked::Many(_), []) => "None".to_owned(),
-      (_, [one]) => (*one).to_owned(),
-      (_, [first, second]) => format!("{first}, {second}"),
-      (_, [first, rest @ ..]) => format!("{first} and {} more", rest.len()),
-   };
-   let many = matches!(picked, Picked::Many(_));
-   let options = options
-      .iter()
-      .map(|option| {
-         let (plugin, key, value) = (plugin.to_owned(), key.to_owned(), option.value.clone());
-         // A second tick can land before the page rebuilds, so the press reads
-         // what the setting holds then, and finds its option by value.
-         let pick: crate::modal::OnPress = Arc::new(move || {
-            if !many {
-               let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-               if open
-                  .select
-                  .as_ref()
-                  .is_some_and(|(owner, open_key)| *owner == plugin && *open_key == key)
-               {
-                  open.select = None;
-               }
-               drop(open);
-            }
-            if let Some(next) = phoenix_runtime::plugins()
-               .into_iter()
-               .find(|info| info.name == plugin)
-               .and_then(|info| info.settings.into_iter().find(|setting| setting.key == key))
-               .and_then(|setting| {
-                  let (Control::Select { options, .. } | Control::Multi { options, .. }) =
-                     &setting.control
-                  else {
-                     return None;
-                  };
-                  let at = options.iter().position(|choice| choice.value == value)?;
-                  setting.control.pick(at)
-               })
-            {
-               phoenix_runtime::set_setting(&plugin, &key, next);
-            }
-            refresh_plugin_page(&plugin);
-         });
-         (option.label.clone(), picked.has(&option.value), pick)
-      })
-      .collect();
-   ModalSection::Select {
-      label: setting.title.clone(),
-      description: setting.description.clone(),
-      chosen: shown,
-      open,
-      checks: many,
-      toggle: Arc::new(move || {
-         let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-         if open.opened != opened {
-            return;
-         }
-         open.select = if open.select.as_ref() == Some(&this) {
-            None
-         } else {
-            Some(this.clone())
-         };
-         drop(open);
-         refresh_plugin_page(&this.0);
-      }),
-      options,
-   }
-}
-
-fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
-   root = section_title(b, root, "Developer");
-   root = b.push_div(root, developer_card(b));
-   root = section_title(b, root, "Startup");
-   root = b.push_div(root, startup_card(b));
-   root
-}
-
-/// Discord's staff switches and the two runtime controls.
-fn developer_card(b: &Builder) -> RawDiv {
-   let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
-   dev_card = b.push_div(
-      dev_card,
-      b.switch_row(
-         "sunbird-staff-unlock",
-         "Staff Unlock",
-         Some("Unlock Discord staff-only settings, experiments, and internal developer menus."),
-         phoenix_runtime::staff_enabled(),
-         Action::ToggleStaff,
-      ),
-   );
-   dev_card = b.push_div(dev_card, b.divider());
-   dev_card = b.push_div(
-      dev_card,
-      b.action_row(
-         "sunbird-open-devtools",
-         "Runtime Console & DevTools",
-         &format!(
-            "Evaluate JavaScript in QuickJS and view live runtime logs ({}).",
-            phoenix_ui_desktop::DEVTOOLS_SHORTCUT
-         ),
-         "Open DevTools",
-         BtnVariant::Secondary,
-         BtnSize::Medium,
-         Action::OpenDevTools,
-      ),
-   );
-   dev_card = b.push_div(dev_card, b.divider());
-   dev_card = b.push_div(
-      dev_card,
-      b.action_row(
-         "sunbird-reload-all",
-         "Reload All Plugins",
-         "Re-evaluate every currently enabled plugin without restarting Discord.",
-         "Reload All",
-         BtnVariant::Secondary,
-         BtnSize::Medium,
-         Action::ReloadAll,
-      ),
-   );
-   dev_card
-}
-
-/// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
-fn startup_card(b: &Builder) -> RawDiv {
-   let config = crate::config::load();
-   let mut start_card = b.card(12.0, 16.0, 8.0, 0.20);
-   start_card = b.push_div(
-      start_card,
-      b.switch_row(
-         "sunbird-auto-start",
-         "Start Sunbird on login",
-         Some("Open Discord with Sunbird when you sign in to your computer."),
-         config.auto_start,
-         Action::SetStartupSetting(|config, on| config.auto_start = on),
-      ),
-   );
-   #[cfg(windows)]
-   {
-      start_card = b.push_div(start_card, b.divider());
-      start_card = b.push_div(
-         start_card,
-         b.switch_row(
-            "sunbird-start-minimized",
-            "Start minimized on login",
-            Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
-            config.start_minimized,
-            Action::SetStartupSetting(|config, on| config.start_minimized = on),
-         ),
-      );
-   }
-   start_card = b.push_div(start_card, b.divider());
-   start_card = b.push_div(
-      start_card,
-      b.switch_row(
-         "sunbird-auto-update",
-         "Auto-update Sunbird on launch",
-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
-         config.auto_update,
-         Action::SetStartupSetting(|config, on| config.auto_update = on),
-      ),
-   );
-   let failed = crate::health::snapshot().feature_failures();
-   if !failed.is_empty() {
-      let names = failed
-         .iter()
-         .map(|patch| patch.name)
-         .collect::<Vec<_>>()
-         .join(", ");
-      start_card = b.push_div(start_card, b.divider());
-      start_card = b.push_div(
-         start_card,
-         b.text_block(
-            "Patch Health",
-            &format!(
-               "Some features did not hook on this Discord build and are off: {names}. The rest \
-                of Sunbird works."
-            ),
-         ),
-      );
-   }
-   start_card
-}
-
-/// Sunbird's own update check.
-fn updates_card(b: &Builder) -> RawDiv {
-   let (upd_desc, upd_btn, upd_var, upd_act) = updates_card_state();
-   let mut upd_card = b.card(10.0, 16.0, 8.0, 0.20);
-   upd_card = b.push_div(
-      upd_card,
-      b.action_row(
-         "sunbird-updates",
-         "Sunbird Updates",
-         &upd_desc,
-         upd_btn,
-         upd_var,
-         BtnSize::Medium,
-         upd_act,
-      ),
-   );
-   #[cfg(windows)]
-   {
-      upd_card = b.push_div(b.push_div(upd_card, b.divider()), discord_row(b));
-   }
-   upd_card = b.push_div(b.push_div(upd_card, b.divider()), server_row(b));
-   upd_card
-}
-
-/// Discord's own update: the pinned build, downloaded only on a press, with
-/// a bar while it downloads.
-#[cfg(windows)]
-fn discord_row(b: &Builder) -> RawDiv {
-   use crate::discord_update::{
-      self as discord,
-      State,
-   };
-   let state = discord::state();
-   if matches!(state, State::Unchecked) {
-      discord::check();
-   }
-   let (line, fraction) = discord::describe(&state);
-   let (label, variant, step) = match state {
-      State::Unchecked | State::Checking => {
-         ("Checking...", BtnVariant::Secondary, DiscordStep::Check)
-      },
-      State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
-      State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
-      State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
-      State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),
-      State::Ready(_) => ("Restart Discord", BtnVariant::Primary, DiscordStep::Restart),
-      State::Failed(_) => ("Try Again", BtnVariant::Secondary, DiscordStep::Check),
-   };
-   let row = b.action_row(
-      "sunbird-discord-update",
-      "Discord",
-      &line,
-      label,
-      variant,
-      BtnSize::Medium,
-      Action::DiscordUpdate(step),
-   );
-   let Some(fraction) = fraction else {
-      return row;
-   };
-   let mut stack = b.v_stack(8.0);
-   stack = b.push_div(stack, row);
-   b.push_div(stack, b.progress_bar(fraction))
-}
-
-const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
-
-fn server_row(b: &Builder) -> RawDiv {
-   b.action_row(
-      "sunbird-join-server",
-      "Sunbird Discord Server",
-      "Get help, report bugs, and follow new releases.",
-      "Join Server",
-      BtnVariant::Secondary,
-      BtnSize::Medium,
-      Action::JoinServer,
-   )
-}
-
-fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
-   let status = update::status();
-   if update::busy() {
-      return (
-         status.unwrap_or_else(|| "Checking for updates...".to_owned()),
-         "Working...",
-         BtnVariant::Secondary,
-         Action::CheckUpdates,
-      );
-   }
-   if let Some(found) = update::found() {
-      if !found.plugins.is_empty() {
-         let desc = match &found.loader {
-            Some(version) => {
-               let updates_loader = phoenix_runtime::platform()
-                  .is_some_and(<dyn phoenix_runtime::Platform>::updates_loader);
-               let hint = if crate::loader_is_installed(version) {
-                  " (restart to apply)"
-               } else if updates_loader {
-                  ""
-               } else {
-                  " (restart to update)"
-               };
-               format!(
-                  "Plugin updates ready: {} · Sunbird {version} available{hint}",
-                  found.plugins.join(", ")
-               )
-            },
-            None => format!("Plugin updates ready: {}", found.plugins.join(", ")),
-         };
-         return (
-            desc,
-            "Apply Updates",
-            BtnVariant::Primary,
-            Action::ApplyUpdates,
-         );
-      }
-      if let Some(version) = found.loader {
-         if crate::recovery::installs_loader() {
-            if crate::loader_is_installed(&version) {
-               return (
-                  "Restart Sunbird to apply the installed update.".to_owned(),
-                  "Check for Updates",
-                  BtnVariant::Secondary,
-                  Action::CheckUpdates,
-               );
-            }
-            return (
-               status.unwrap_or_else(|| format!("Sunbird {version} is available.")),
-               "Apply Updates",
-               BtnVariant::Primary,
-               Action::ApplyUpdates,
-            );
-         }
-         return (
-            format!("Sunbird {version} is available — restart Sunbird to update."),
-            "Check for Updates",
-            BtnVariant::Secondary,
-            Action::CheckUpdates,
-         );
-      }
-   }
-   (
-      status.unwrap_or_else(|| format!("Sunbird {} is up to date.", update::VERSION)),
-      "Check for Updates",
-      BtnVariant::Secondary,
-      Action::CheckUpdates,
-   )
-}
-
 #[cfg(test)]
 mod tests {
+   use std::collections::{BTreeMap, BTreeSet};
+
    use super::matches_query;
+
+   #[test]
+   fn staged_update_covers_only_the_same_release_and_plugin_contents() {
+      let mut update = phoenix_runtime::update::Update {
+         loader:      Some("1".to_owned()),
+         loader_crcs: BTreeMap::new(),
+         plugins:     vec!["example".to_owned()],
+         plugin_crcs: [("example".to_owned(), 42)].into(),
+         wasm:        BTreeSet::new(),
+      };
+      let mut installed = crate::InstalledUpdate {
+         version: "1".to_owned(),
+         staged:  None,
+      };
+      assert!(!installed.ready_for(&update));
+      installed.staged = Some(update.clone());
+      assert!(installed.ready_for(&update));
+      update.wasm.insert("example".to_owned());
+      assert!(!installed.ready_for(&update));
+      update.wasm.clear();
+      update.plugin_crcs.insert("example".to_owned(), 43);
+      assert!(!installed.ready_for(&update));
+      update.plugins.clear();
+      update.plugin_crcs.clear();
+      assert!(installed.ready_for(&update));
+      update.loader = Some("2".to_owned());
+      assert!(!installed.ready_for(&update));
+   }
 
    #[test]
    fn search_ignores_dashes_and_word_order() {

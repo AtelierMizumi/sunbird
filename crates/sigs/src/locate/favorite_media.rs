@@ -26,8 +26,6 @@ use crate::{
       Native,
       Op,
       Reg,
-      Step,
-      Value,
    },
    locate::{
       self,
@@ -143,8 +141,8 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
       return Err("MediaItem optional String niche changed".to_owned());
    }
 
-   let (build, attachment, test) = media_builder(ix, gif.video)?;
-   let string_from_slice = string_constructor(attachment)?;
+   let (build, attachment, test) = media_builder(ix, &gif)?;
+   let string_from_slice = string_constructor(ix, attachment)?;
    let animated_call = animated_check(build, test)?;
    let embed_animated_call = embed_animated_check(ix, build, test)?;
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
@@ -560,39 +558,80 @@ fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
 }
 
 /// The media list builder, its callee building an attachment's favorite and
-/// its animated format test. The last two load `gif`, `webp` and `avif`,
-/// which Windows merges into one literal and Linux keeps apart; the favorite
-/// builder clears its `video` flag. The builder calls both and names `.gif`.
-fn media_builder<'a>(ix: &'a Index<'a>, video: usize) -> Found<(Func<'a>, Func<'a>, usize)> {
-   let formats = || {
-      ix.literal(b"avif").filter(|func| {
-         [&b"gif"[..], b"webp", b"avif"]
-            .iter()
-            .all(|prefix| loads_prefix(ix, func, prefix))
-      })
-   };
-   let attachment = formats()
+/// its animated format test. The last two check the URL's extension: up to
+/// build 2383 each loads `gif`, `webp` and `avif` itself (Windows merges them
+/// into one literal, Linux keeps them apart), while 2498 checks only `gif`, in
+/// one `(url, animated)` helper the favorite builder calls and the test jumps
+/// to after picking the URL. The favorite builder clears its `video` flag. The
+/// builder calls both and names `.gif`.
+fn media_builder<'a>(ix: &'a Index<'a>, gif: &GifLayout) -> Found<(Func<'a>, Func<'a>, usize)> {
+   let checks = ix
+      .literal(b"gif")
+      .filter(|func| loads_prefix(ix, func, b"gif"));
+   let starts = checks.iter().map(|func| func.start).collect::<Vec<_>>();
+   let mut formats = checks
+      .callers()
+      .into_iter()
+      .chain(checks)
+      .collect::<Vec<_>>();
+   formats.sort_unstable_by_key(|func| func.start);
+   formats.dedup_by_key(|func| func.start);
+   let attachment = formats
+      .iter()
+      .filter(|func| fills_favorite(ix, func, gif))
+      .copied()
+      .collect::<Vec<_>>();
+   let attachment = crate::one("attachment favorite builder", &attachment)?;
+   // Callers of a check that merely call it go on to do more than test.
+   let tests = formats
+      .iter()
       .filter(|func| {
-         func.steps().iter().any(|s| {
-            matches!(s.op, Op::Store { offset, size: 1, value: Value::Imm(0), .. }
-               if usize::try_from(offset).ok() == Some(video))
-         })
+         func.start != attachment.start
+            && func.size() < 256
+            && (starts.contains(&func.start)
+               || func
+                  .steps()
+                  .iter()
+                  .any(|s| matches!(s.op, Op::Jump(to) if starts.contains(&to))))
       })
-      .one("attachment favorite builder")?;
-   let tests = formats().filter(|func| func.start != attachment.start && func.size() < 256);
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
    let build = attachment
       .callers()
-      .and(&tests.callers())
-      .filter(|func| loads_prefix(ix, func, b".gif"))
+      .filter(|func| {
+         loads_prefix(ix, func, b".gif") && func.calls().iter().any(|c| tests.contains(c))
+      })
       .one("media list builder")?;
    let calls = build.calls();
    let test = tests
-      .filter(|func| calls.contains(&func.start))
-      .one("animated format check")?;
-   Ok((build, attachment, test.start))
+      .into_iter()
+      .filter(|test| calls.contains(test))
+      .collect();
+   Ok((build, attachment, only(test, "animated format check")?))
 }
 
-/// The builder's one call to its `gif`/`webp`/`avif` test for an attachment
+/// Whether `func` stores a cleared `video` flag beside a `GifFavorite`'s width
+/// and height through one base register. Other bytes at the flag's offset,
+/// such as a stack argument, come without those.
+fn fills_favorite(ix: &Index<'_>, func: &Func<'_>, gif: &GifLayout) -> bool {
+   let steps = func.steps();
+   let stores = |at: usize, len: u8, on: Reg| {
+      steps.iter().any(|s| {
+         matches!(s.op, Op::Store { offset, size, base, .. }
+            if base == on && size == len && usize::try_from(offset).ok() == Some(at))
+      })
+   };
+   steps.iter().any(|s| {
+      matches!(s.op, Op::Store { offset, size: 1, value, base }
+         if usize::try_from(offset).ok() == Some(gif.video)
+            && base != ix.isa.sp()
+            && ix.isa.is_zero(value)
+            && stores(gif.width, 4, base)
+            && stores(gif.height, 4, base))
+   })
+}
+
+/// The builder's one call to its animated format test for an attachment
 /// (both URLs and the attachment's animated flag), which decides whether it
 /// builds an animation. Embed paths call the test elsewhere.
 fn animated_check(build: Func<'_>, test: usize) -> Found<usize> {
@@ -865,21 +904,30 @@ fn node_new(ix: &Index<'_>, render: usize) -> Found<usize> {
 }
 
 /// Whether `func`, past leading jumps (build 2383 chains two thunks), takes
-/// nothing and first tries its pool, `call; test rax, rax`.
+/// nothing and first tries its pool, `call; test rax, rax`. macOS keeps frame
+/// pointers, so its thunks push and pop `rbp` around the jump.
 fn pooled(ix: &Index<'_>, mut func: usize) -> bool {
    const THUNKS: usize = 4;
    for _ in 0..THUNKS {
-      match ix.func(func).map(|f| f.head(1)).as_deref() {
-         Ok(
-            [
-               Step {
-                  op: Op::Jump(target),
-                  ..
-               },
-            ],
-         ) => func = *target,
-         _ => break,
+      let Ok(head) = ix.func(func).map(|f| f.head(4)) else {
+         break;
+      };
+      let Some((jump, target)) = head.iter().enumerate().find_map(|(at, s)| {
+         match s.op {
+            Op::Jump(target) => Some((at, target)),
+            _ => None,
+         }
+      }) else {
+         break;
+      };
+      let frame = head[..jump].iter().all(|s| {
+         matches!(s.native, Native::X86(Mnemonic::Push | Mnemonic::Pop))
+            || matches!(s.op, Op::Move { src, .. } if src == ix.isa.sp())
+      });
+      if !frame {
+         break;
       }
+      func = target;
    }
    let Ok(head) = ix.func(func).map(|f| f.head(24)) else {
       return false;
@@ -1053,11 +1101,20 @@ fn element_size(ix: &Index<'_>, push: usize) -> Found<usize> {
       .ok_or_else(|| "component element size is unknown".to_owned())
 }
 
-/// The one callee `attachment` calls exactly twice, copying the favorite's
-/// two Strings.
-fn string_constructor(attachment: Func<'_>) -> Found<usize> {
-   let calls = attachment.calls();
-   let twice = calls
+/// The one callee of `attachment` called exactly twice by it and its callees,
+/// making the favorite's two Strings: both from `attachment` up to build
+/// 2383, the source through a media proxy helper that falls back to the
+/// constructor on 2498. Linux and macOS builds put unwind cleanup after the
+/// return, so only calls before it count.
+fn string_constructor(ix: &Index<'_>, attachment: Func<'_>) -> Found<usize> {
+   let direct = returning_calls(attachment);
+   let calls = direct
+      .iter()
+      .filter_map(|&callee| ix.function(callee))
+      .flat_map(returning_calls)
+      .chain(direct.iter().copied())
+      .collect::<Vec<_>>();
+   let twice = direct
       .iter()
       .copied()
       .filter(|callee| calls.iter().filter(|other| *other == callee).count() == 2)

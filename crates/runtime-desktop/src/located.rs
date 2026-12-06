@@ -28,6 +28,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::located::{
+   rebase,
+   span,
+};
 use phoenix_sigs::{
    Found,
    index::{
@@ -93,6 +97,7 @@ use phoenix_sigs::{
          self,
          MessageMenu,
          SubmenuLayout,
+         TargetMenus,
       },
       message::{
          self,
@@ -157,11 +162,6 @@ impl<'img> LazyIndex<'img> {
          image,
          index: OnceLock::new(),
       }
-   }
-
-   /// The image, without building the index.
-   pub const fn image(&self) -> &'img Image<'img> {
-      self.image
    }
 
    /// [`phoenix_sigs::locate::hookable`] read from the image, so a warm start
@@ -245,6 +245,15 @@ pub static MODAL: Locator<Modal> = Locator::new("modal::modal", |ix| {
    let layout = GPUI_LAYOUTS.get(ix)?;
    modal::modal(ix, GPUI.get(ix)?.div_into_any, &layout.div)
 });
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
+   Locator::new("gpui::view_notify", |ix| gpui::view_notify(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static APP_BORROW: Locator<gpui::AppBorrow> =
+   Locator::new("gpui::app_borrow", |ix| gpui::app_borrow(ix));
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub static LINUX_EVENT_LOOP: Locator<gpui::LinuxEventLoop> =
+   Locator::new("gpui::linux_event_loop", |ix| gpui::linux_event_loop(ix));
 pub static TEXT_FIELDS: Locator<TextFields> =
    Locator::new("fields::text_fields", |ix| fields::text_fields(ix));
 pub static ANIMATION_FRAME: Locator<usize> =
@@ -253,6 +262,12 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
    Locator::new("menu::message_context_menu", |ix| {
       menu::message_context_menu(ix)
    });
+pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus", |ix| {
+   // The `MenuItem` stride comes from the message menu's layout, which is
+   // located and cached already.
+   let item = MESSAGE_CONTEXT_MENU.get(ix)?.layout.size;
+   menu::target_menus(ix, item)
+});
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
@@ -324,7 +339,14 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ACCESS_GATE,
       &TEXT_FIELDS,
       &ANIMATION_FRAME,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &VIEW_NOTIFY,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &APP_BORROW,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &LINUX_EVENT_LOOP,
       &MESSAGE_CONTEXT_MENU,
+      &TARGET_MENUS,
       &DM_ROW,
       &MODAL,
       #[cfg(target_os = "linux")]
@@ -489,17 +511,6 @@ pub fn save() {
    }
 }
 
-/// The image's address range.
-fn span(image: &Image<'_>) -> Option<(u64, u64)> {
-   let base = image.segments.iter().map(|segment| segment.addr).min()?;
-   let end = image
-      .segments
-      .iter()
-      .map(|segment| segment.addr + segment.bytes.len())
-      .max()?;
-   Some((u64::try_from(base).ok()?, u64::try_from(end).ok()?))
-}
-
 /// This Discord file and these locators: the file's size and modification
 /// time, its unwind table or build ID, and the locators' source hash.
 fn key(image: &Image<'_>) -> String {
@@ -527,49 +538,4 @@ fn fnv(bytes: &[u8]) -> u64 {
    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
       (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
    })
-}
-
-/// Moves every number in `value` that lies inside `old` by `moved`: the saved
-/// addresses. Offsets and sizes are far smaller than any image address, so
-/// none of them falls inside.
-fn rebase(value: &mut Value, old: std::ops::Range<u64>, moved: u64) {
-   match value {
-      Value::Number(number) => {
-         if let Some(addr) = number.as_u64()
-            && old.contains(&addr)
-         {
-            *number = addr.wrapping_add(moved).into();
-         }
-      },
-      Value::Array(items) => {
-         for item in items {
-            rebase(item, old.clone(), moved);
-         }
-      },
-      Value::Object(fields) => {
-         for field in fields.values_mut() {
-            rebase(field, old.clone(), moved);
-         }
-      },
-      Value::Null | Value::Bool(_) | Value::String(_) => {},
-   }
-}
-
-#[cfg(test)]
-mod tests {
-   use super::*;
-
-   #[test]
-   fn rebase_moves_only_addresses() {
-      let mut value = serde_json::json!({
-         "Ok": { "func": 0x1_4000_1000_u64, "offset": 0x88, "list": [0x1_4000_2000_u64, 3] }
-      });
-      rebase(&mut value, 0x1_4000_0000..0x1_5000_0000, 0x10_0000);
-      assert_eq!(
-         value,
-         serde_json::json!({
-            "Ok": { "func": 0x1_4010_1000_u64, "offset": 0x88, "list": [0x1_4010_2000_u64, 3] }
-         })
-      );
-   }
 }

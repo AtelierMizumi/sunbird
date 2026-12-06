@@ -18,6 +18,7 @@ use crate::settings::{
    rows::{
       InputKind,
       button_row,
+      notice_section,
       section,
       select_row,
       switch_row,
@@ -30,32 +31,38 @@ use crate::settings::{
 
 pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
    let (subtitle, status) = match &plugin.state {
+      PluginState::Unsupported { .. } => (None, "Unsupported"),
       PluginState::Failed(error) => (Some(format!("Failed: {error}")), "failed"),
       PluginState::On => (None, "running"),
       PluginState::Off => (None, "off"),
    };
    let (rows, fields) = setting_controls(index, plugin);
-   let mut sections = vec![section("", vec![switch_row(
-      Some(ICON_PLUGIN),
-      "Enabled",
-      subtitle.as_deref(),
-      plugin.state.is_on(),
-      Press::Toggle(index),
-      Press::Toggle(index),
-   )])];
+   let switch = if plugin.state.supported() {
+      switch_row(
+         Some(ICON_PLUGIN),
+         "Enabled",
+         subtitle.as_deref(),
+         plugin.state.is_on(),
+         Press::Toggle(index),
+         Press::Toggle(index),
+      )
+   } else {
+      value_row("Enabled", "Unsupported")
+   };
+   let mut sections = vec![section("", vec![switch])];
    if !rows.is_empty() {
       sections.push(section("Settings", rows));
    }
    sections.extend(fields);
-   let mut actions = vec![
-      button_row(
-         "Edit code",
-         ICON_CONSOLE,
-         Some(Press::EditCode(index)),
-         true,
-      ),
-      button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false),
-   ];
+   let mut actions = vec![button_row(
+      "Edit code",
+      ICON_CONSOLE,
+      Some(Press::EditCode(index)),
+      true,
+   )];
+   if plugin.state.supported() {
+      actions.push(button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false));
+   }
    if plugin.installed {
       let mut uninstall = button_row(
          "Uninstall",
@@ -132,6 +139,13 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
                inner.kids.remove(0);
             }
             rows.push(row);
+         },
+         Control::Notice { danger } => {
+            fields.push(notice_section(
+               &setting.title,
+               description.unwrap_or(""),
+               *danger,
+            ));
          },
          Control::Text(current) => fields.push(field(current, InputKind::Text)),
          Control::Secret(current) => fields.push(field(current, InputKind::Secret)),

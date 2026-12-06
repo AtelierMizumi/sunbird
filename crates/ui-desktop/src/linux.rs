@@ -209,21 +209,21 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("xdg-open").arg(target))
    }
 
-   fn pick_js_path() -> Option<PathBuf> {
+   fn pick_plugin_path() -> Option<PathBuf> {
       let mut zenity = Command::new("zenity");
       zenity.args([
          "--file-selection",
-         "--title=Install Sunbird Plugin (.js)",
-         "--file-filter=JavaScript Plugins | *.js",
+         "--title=Install Sunbird Plugin (.js, .wasm)",
+         "--file-filter=Sunbird Plugins | *.js *.wasm",
          "--file-filter=All Files | *",
       ]);
       let mut kdialog = Command::new("kdialog");
       kdialog.args([
          "--title",
-         "Install Sunbird Plugin (.js)",
+         "Install Sunbird Plugin (.js, .wasm)",
          "--getopenfilename",
          ".",
-         "*.js|JavaScript Plugins",
+         "*.js *.wasm|Sunbird Plugins",
       ]);
       // The first dialog that starts decides; a cancel there is final.
       let output = [zenity, kdialog]
@@ -246,7 +246,7 @@ impl DesktopHost for Host {
       static STARTED: Once = Once::new();
       STARTED.call_once(|| {
          if let Err(err) = start_indicator() {
-            log::info!("tray: {err}, press Ctrl+Shift+C in Discord for Sunbird DevTools");
+            log::info!("tray: {err}, press Ctrl+Shift+X in Discord for Sunbird DevTools");
          }
       });
    }
@@ -306,7 +306,7 @@ fn start_indicator() -> Result<(), Error> {
          drop(stdin);
          if child.wait().is_ok_and(|status| !status.success()) {
             log::info!(
-               "tray: needs python3 with GTK 3 and AppIndicator bindings; press Ctrl+Shift+C in \
+               "tray: needs python3 with GTK 3 and AppIndicator bindings; press Ctrl+Shift+X in \
                 Discord for Sunbird DevTools"
             );
          }

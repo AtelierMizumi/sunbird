@@ -19,6 +19,7 @@ thread_local! {
 struct ScrollSpeedFix;
 
 #[sunbird_sdk::plugin(
+   platform: "linux",
    grants: [],
    description: "Fixes slow mouse wheel scrolling in messages and DMs when Discord is zoomed in \
                  (Linux desktop)",

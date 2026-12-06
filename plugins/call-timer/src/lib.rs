@@ -84,6 +84,7 @@ fn follow(state: &mut State, channel: Option<u64>, session: Option<String>) -> O
 struct CallTimer;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [gateway],
    description: "Shows how long you have been in a voice call (Desktop, after a restart)",
    version: "0.3.0",

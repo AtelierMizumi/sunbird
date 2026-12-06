@@ -234,6 +234,7 @@ async fn count(guild: u64) -> Result<(), String> {
 struct MemberCount;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [discord_write],
    description: "Shows how many members a server has, and how many are online, in its tooltip in the server list",
    version: "1.0.0",

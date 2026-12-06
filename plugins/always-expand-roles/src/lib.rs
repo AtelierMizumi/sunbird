@@ -22,6 +22,7 @@ thread_local! {
 struct AlwaysExpandRoles;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [],
    description: "Always expands the role list in profile popouts (Desktop)",
    version: "1.0.0",

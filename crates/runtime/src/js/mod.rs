@@ -29,6 +29,7 @@ use std::{
    sync::{
       Arc,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -120,6 +121,16 @@ const HEAP_LIMIT: usize = 128 << 20;
 /// Drains in a row that may run out of budget before [`Engine::starve`] runs.
 const OVERRUNS: u32 = 3;
 
+/// Whether a drain ran out of budget with promise jobs still queued.
+static JOBS_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// Whether promise jobs wait for the next entry into the engine, which any
+/// gateway event then makes even when no JS plugin hooks it.
+#[must_use]
+pub fn jobs_left() -> bool {
+   JOBS_LEFT.load(Ordering::Acquire)
+}
+
 const SEEN_URLS: usize = 32_768;
 
 /// The exact URLs Discord's own payloads carried. Anyone can post a link, so a
@@ -204,6 +215,7 @@ impl Budget {
 struct Loaded {
    source: String,
    origin: Origin,
+   header: Header,
    state:  PluginState,
 }
 
@@ -218,16 +230,24 @@ enum Origin {
 }
 
 impl Loaded {
-   const fn new(source: String, origin: Origin) -> Self {
+   fn new(source: String, origin: Origin) -> Self {
+      let header = Header::from(source.as_str());
       Self {
+         state: header.initial_state(false),
+         header,
          source,
          origin,
-         state: PluginState::Off,
       }
    }
 
+   fn replace_source(&mut self, source: String) -> String {
+      self.header = Header::from(source.as_str());
+      self.state = self.header.initial_state(self.state.requested());
+      std::mem::replace(&mut self.source, source)
+   }
+
    fn install(&mut self, source: String) {
-      let old = std::mem::replace(&mut self.source, source);
+      let old = self.replace_source(source);
       if matches!(self.origin, Origin::Bundled) {
          self.origin = Origin::Replacing(old);
       }
@@ -395,6 +415,7 @@ impl Engine {
             Ok(true) => {},
             Ok(false) => {
                self.overruns.set(0);
+               JOBS_LEFT.store(false, Ordering::Release);
                return;
             },
             Err(err) => log::error!("a promise job threw: {err}"),
@@ -403,11 +424,13 @@ impl Engine {
       let overruns = self.overruns.get() + 1;
       if overruns < OVERRUNS {
          self.overruns.set(overruns);
+         JOBS_LEFT.store(true, Ordering::Release);
          log::warn!("promise jobs ran past {BUDGET:?}, the rest wait for the next call");
          return;
       }
       self.overruns.set(0);
       self.starve();
+      JOBS_LEFT.store(false, Ordering::Release);
    }
 
    /// Runs out the queue with every allocation failing. A job that would
@@ -476,7 +499,7 @@ impl Engine {
                   name: name.clone(),
                   state: loaded.state.clone(),
                   installed: !matches!(loaded.origin, Origin::Bundled),
-                  header: Header::from(loaded.source.as_str()),
+                  header: loaded.header.clone(),
                   settings,
                   permissions: loaded
                      .source
@@ -497,7 +520,7 @@ impl Engine {
          .then_some(source)
          .ok_or_else(|| Error::Js(format!("the name {CONSOLE} belongs to the debug shell")))
          .and_then(|source| {
-            if let Some(min) = Header::from(source).min_sunbird.filter(|min| outdated(min)) {
+            if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
                return Err(Error::Js(format!(
                   "needs Sunbird {min}, update Sunbird first"
                )));
@@ -519,6 +542,10 @@ impl Engine {
                   .map_err(|err| SourceError::caught(&err, source))
             })
          });
+      if outcome.is_err() {
+         // What it registered before it threw would otherwise stay live.
+         self.unload(name);
+      }
       let loaded = self.plugins.get_mut(name)?;
       match outcome {
          Ok(()) => {
@@ -590,20 +617,25 @@ impl Engine {
       });
    }
 
-   pub fn set_enabled(&mut self, name: &str, enabled: bool) {
-      let Some(loaded) = self.plugins.get_mut(name) else {
-         return;
-      };
-      if loaded.state.is_on() == enabled {
-         return;
+   pub fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<(), crate::ToggleError> {
+      let loaded = self
+         .plugins
+         .get_mut(name)
+         .ok_or(crate::ToggleError::Missing)?;
+      if !loaded.state.supported() {
+         return Err(crate::ToggleError::Unsupported);
       }
-      loaded.state = PluginState::from_switch(enabled);
+      if loaded.state.is_on() == enabled {
+         return Ok(());
+      }
+      loaded.state = loaded.header.initial_state(enabled);
       if enabled {
          self.eval(name);
       } else {
          self.unload(name);
       }
       self.save_choices();
+      Ok(())
    }
 
    /// Adds `name` or replaces its source, then runs it unless the user turned
@@ -612,18 +644,27 @@ impl Engine {
    /// New code that throws while starting is dropped and its error returned.
    /// The version that ran before runs again, and a new plugin is not added.
    /// Over a version that already failed, the new code stays.
-   pub fn install(&mut self, name: &str, source: String) -> Result<(), SourceError> {
+   pub fn install(
+      &mut self,
+      name: &str,
+      source: String,
+      enable_new: bool,
+   ) -> Result<(), SourceError> {
       let previous = self.plugins.get(name).cloned();
       let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
          loaded.install(source);
          loaded.state.is_on()
       } else {
          let mut loaded = Loaded::new(source, Origin::Installed);
-         loaded.state = PluginState::On;
+         loaded.state = loaded.header.initial_state(enable_new);
+         let on = loaded.state.is_on();
          self.plugins.insert(name.to_owned(), loaded);
-         true
+         on
       };
       if !enabled {
+         if previous.as_ref().is_some_and(|old| old.state.is_on()) {
+            self.unload(name);
+         }
          return Ok(());
       }
       self.unload(name);
@@ -655,8 +696,7 @@ impl Engine {
          else {
             return None;
          };
-         loaded.source = bundled;
-         loaded.state = PluginState::from_switch(loaded.state.is_on());
+         loaded.replace_source(bundled);
          Some(loaded.state.is_on())
       });
       let outcome = if let Some(enabled) = restored {
@@ -696,13 +736,18 @@ impl Engine {
    }
 
    pub fn save_choices(&self) {
+      // Safe mode's plugins are off only for this start; saving now would
+      // make that permanent.
+      if crate::safe_mode() {
+         return;
+      }
       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
       for (name, loaded) in &self.plugins {
-         if Header::from(loaded.source.as_str()).default_off {
-            if loaded.state.is_on() {
+         if loaded.header.default_off {
+            if loaded.state.requested() {
                enabled.insert(name.clone());
             }
-         } else if !loaded.state.is_on() {
+         } else if !loaded.state.requested() {
             disabled.insert(name.clone());
          }
       }
@@ -1107,12 +1152,12 @@ pub fn load_plugins(
       !replaced
    });
    for (name, loaded) in &mut plugins {
-      let enabled = if Header::from(loaded.source.as_str()).default_off {
+      let enabled = if loaded.header.default_off {
          choices.enabled.contains(name)
       } else {
          !choices.disabled.contains(name)
       };
-      loaded.state = PluginState::from_switch(enabled);
+      loaded.state = loaded.header.initial_state(enabled && !crate::safe_mode());
    }
 
    let mut engine = state
@@ -1177,13 +1222,34 @@ mod tests {
    }
 
    #[test]
+   fn unsupported_install_and_replacement_never_run() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
+      engine.install("p", source.to_owned(), true).unwrap();
+      assert!(matches!(engine.set_enabled("p", true), Err(crate::ToggleError::Unsupported)));
+      engine.reload("p");
+      let info = engine.plugins().pop().unwrap();
+      assert!(!info.state.supported());
+      assert!(!info.state.is_on());
+      assert!(info.state.error().is_none());
+
+      engine.plugins.insert("p".to_owned(), loaded(PluginState::Off));
+      engine.install("p", source.to_owned(), true).unwrap();
+      assert!(!engine.plugins["p"].state.supported());
+      engine
+         .install("p", "throw new Error('disabled code ran');".into(), true)
+         .unwrap();
+      assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
    fn code_for_a_plugin_that_is_off_is_saved_without_running() {
       let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
       engine
          .plugins
          .insert("p".to_owned(), loaded(PluginState::Off));
       let broken = "throw new Error('boom');";
-      assert!(engine.install("p", broken.to_owned()).is_ok());
+      assert!(engine.install("p", broken.to_owned(), true).is_ok());
       assert_eq!(engine.source("p").as_deref(), Some(broken));
       assert!(matches!(
          engine.plugins.get("p").map(|loaded| &loaded.state),

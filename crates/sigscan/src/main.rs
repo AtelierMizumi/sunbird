@@ -322,6 +322,11 @@ fn check(
             }),
          );
          report(
+            "dispatch observers",
+            locate::gateway::dispatch_observers(ix)
+               .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock)),
+         );
+         report(
             "host allocator",
             match http
                .as_ref()
@@ -341,7 +346,7 @@ fn check(
                None => Err("no http transport".to_owned()),
             },
          );
-         report("notification gate", locate::notification_gate(ix).map(at));
+         report("access enforced", locate::access_enforced(ix).map(|func| at(func.start)));
          if abi == x86::Abi::SysV && !macho {
             report(
                "stream engine",
@@ -508,6 +513,11 @@ fn check(
                   .collect::<Vec<_>>()
                   .join(", ")
             }),
+         );
+         report(
+            "dispatch observers",
+            locate::gateway::dispatch_observers(ix)
+               .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock)),
          );
          let gpui = locate::gpui::gpui(ix);
          report(
