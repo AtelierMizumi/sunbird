@@ -27,14 +27,16 @@ jobs:
       - name: Build release libphoenix.so
         run: cargo build --locked --release -p phoenix-loader
 
-      - name: Bundle TypeScript plugins
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: |
           npm install --no-save --no-package-lock esbuild@0.25.12
           mkdir -p release-assets/plugins
-          ESBUILD=node_modules/.bin/esbuild node web/tools/bundle-plugins.ts --out release-assets/plugins
+          nix develop --command env ESBUILD=node_modules/.bin/esbuild node web/tools/bundle-plugins.ts --out release-assets/plugins
           cp target/release/libphoenix.so release-assets/libphoenix-linux-x86_64.so
           cp release-assets/plugins/stream-unlock.js release-assets/stream-unlock.js
           cp scripts/install-linux.sh release-assets/install-linux.sh

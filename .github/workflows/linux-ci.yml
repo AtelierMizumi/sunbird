@@ -40,6 +40,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -50,7 +51,7 @@ jobs:
         run: |
           npm install --no-save --no-package-lock esbuild@0.25.12
           mkdir -p /tmp/sunbird-plugins
-          ESBUILD=node_modules/.bin/esbuild node web/tools/bundle-plugins.ts --out /tmp/sunbird-plugins
+          nix develop --command env ESBUILD=node_modules/.bin/esbuild node web/tools/bundle-plugins.ts --out /tmp/sunbird-plugins
           test -s /tmp/sunbird-plugins/stream-unlock.js
 
       - name: Validate shell scripts & PKGBUILD syntax
